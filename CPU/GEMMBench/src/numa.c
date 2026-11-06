@@ -203,6 +203,35 @@ void numa_plan(const numa_topology_t *t, int mode, int nthreads, numa_plan_t *p)
 
 // ---------------------------------------------------------------------------
 static numa_plan_t g_plan;
+// topology of the plan currently in g_plan; a DEFAULT (unpin) plan restores
+// the affinity to every CPU of this set — sched_getaffinity() would only
+// return the thread's already-restricted mask, making "unpin" a no-op after
+// a previous rung pinned the team.
+static const numa_topology_t *g_topo;
+
+static void pin_full_set(void)
+{
+    if (!g_topo) return;
+    int maxcpu = NUMA_MAX_CPUS;
+    size_t sz = CPU_ALLOC_SIZE(maxcpu);
+    cpu_set_t *set = CPU_ALLOC(maxcpu);
+    if (!set) return;
+    CPU_ZERO_S(sz, set);
+    for (int ni = 0; ni < g_topo->n_nodes; ni++)
+        for (int c = 0; c < g_topo->node[ni].ncpus; c++) {
+            int cpu = g_topo->node[ni].cpus[c];
+            if (cpu >= 0 && cpu < maxcpu) CPU_SET_S(cpu, sz, set);
+        }
+    if (sched_setaffinity(0, sz, set) != 0) {
+        static int warned = 0;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "numa: sched_setaffinity(full set) failed: %s\n",
+                    strerror(errno));
+        }
+    }
+    CPU_FREE(set);
+}
 
 static void numa_pin_self(void)
 {
@@ -210,13 +239,15 @@ static void numa_pin_self(void)
 #ifdef _OPENMP
     r = omp_get_thread_num();
 #endif
-    pin_to_cpu(r < g_plan.nthreads ? g_plan.cpu[r] : -1);
+    int cpu = r < g_plan.nthreads ? g_plan.cpu[r] : -1;
+    if (cpu >= 0) pin_to_cpu(cpu);
+    else          pin_full_set();
 }
 
 void numa_apply_plan(const numa_topology_t *t, const numa_plan_t *p)
 {
-    (void)t;
     g_plan = *p;
+    g_topo = t;
 #ifdef _OPENMP
     if (p->nthreads > 1) {
         #pragma omp parallel

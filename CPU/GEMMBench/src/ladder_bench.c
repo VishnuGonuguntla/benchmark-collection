@@ -6,7 +6,6 @@
 #include "runner.h"
 #include "levels.h"
 #include "numa.h"
-#include "profiler.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,9 +23,6 @@ int main(int argc, char **argv)
     if (rc == 1) return 0;            // -h
     if (rc < 0) return 1;
     if (a.tile_mode == TUNE_HELP) { ladder_print_tiles(); return 0; }
-
-    // LIKWID_MARKER_INIT must precede the first OpenMP region
-    ladder_markers_init();
 
     if (a.M > 0x7fffffffu || a.N > 0x7fffffffu || a.K > 0x7fffffffu) {
         fprintf(stderr, "dimensions must be < 2^31 (cblas LP64 interface)\n");
@@ -61,6 +57,5 @@ int main(int argc, char **argv)
     if (a.csv) ladder_write_csv(a.csv, rows, nrows);
 
     ladder_free(&ctx);
-    ladder_markers_finish();         // writes the region results for likwid-perfctr
     return 0;
 }

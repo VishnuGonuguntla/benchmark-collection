@@ -1,5 +1,4 @@
 #include "runner.h"
-#include "profiler.h"
 #include "bf16.h"
 
 #include <stdio.h>
@@ -460,13 +459,18 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
     int reps = a->repeats;
 
     // ---- vendor library rungs: open whatever this build was configured for ----
+    // Only libraries that the -l selection actually runs: a pass over
+    // the hand-written rungs (-l 0,..,5) must not dlopen BLIS, whose thread
+    // pool would spin during the timed intervals, and a library-only pass
+    // must not load the other libraries (they would become the reference and
+    // the verification would compare a library against itself).
     blas_lib_t libs[LIB_COUNT];
     int have[LIB_COUNT];
     memset(libs, 0, sizeof(libs));
     memset(have, 0, sizeof(have));
     for (int id = LVL_LIB_FIRST; id < LVL_COUNT; id++) {
         blas_lib_id slot = LIB_FOR_LVL(id);
-        if (level_compiled(id)) {
+        if (level_compiled(id) && (!want || ((want >> id) & 1))) {
             blas_open(slot, &libs[slot]);
             have[slot] = libs[slot].ok;
         }
@@ -478,6 +482,16 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
     for (int i = 0; i < LIB_COUNT; i++) {
         blas_lib_t *l = &libs[BLAS_REF_PRIORITY[i]];
         if (l->ok) { ref_lib = l; break; }
+    }
+    // If this process runs nothing but vendor rungs, every library reference
+    // would be the rung comparing itself against itself.  Fall back to the
+    // deterministic V2 kernel instead, so verifying e.g. -l aocl really
+    // checks AOCL's output against an independent computation.
+    {
+        int hand_selected = !want;      // want == 0 runs the whole ladder
+        for (int id = 0; !hand_selected && id < LVL_LIB_FIRST; id++)
+            if (level_compiled(id) && ((want >> id) & 1)) hand_selected = 1;
+        if (!hand_selected) ref_lib = NULL;
     }
 
     GEMM_T *ref = NULL;
@@ -511,7 +525,7 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
         if (!level_compiled(id)) {
             if (want && ((want >> id) & 1))
                 printf("    %-30s not compiled in this build "
-                       "(see LEVELS/BLAS_LIBS in config.mk)\n",
+                       "(set its *_PATH in config.mk, see BLAS_LIBS)\n",
                        LEVEL_TABLE[id].name);
             continue;
         }
@@ -525,6 +539,14 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
                 continue;
             }
             lp = &libs[slot];
+            // A previous V3-V5 rung may still have the OMP pool pinned to
+            // its NUMA plan; library worker threads inherit the creating
+            // thread's affinity mask, so one pinned master would squeeze
+            // the whole internal pool onto a single core.  Release the team
+            // to the full CPU set before touching the library.
+            numa_plan_t dp;
+            numa_plan(topo, NUMA_MODE_DEFAULT, nthreads, &dp);
+            numa_apply_plan(topo, &dp);
             if (a->report) {
                 printf("    %-8s %s\n", "library:", lp->path);
                 if (lp->info[0]) printf("    %-8s %s\n", "build:", lp->info);
@@ -555,12 +577,12 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
             nz.plan = &st_group.plan;
             memcpy(nz.Brep, st_group.Brep, sizeof(nz.Brep));
         } else if (id == LVL_BF16) {
-            // staged Ap/Bp, built once outside the timed + marker regions
+            // staged Ap/Bp, built once outside the timed region
             if (!bf16_supported()) {
                 printf("    %-30s NOT AVAILABLE: %s\n",
                        LEVEL_TABLE[id].name,
                        "CPU or build lacks AVX512_BF16 (needs -mavx512bf16, "
-                       "FP32 build; see LEVELS=bf16)");
+                       "FP32 build)");
                 continue;
             }
             if (!st_bf16.active && bf16_prepare(ctx, &st_bf16) != 0) {
@@ -596,10 +618,6 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
         rung_arg r = { use_ctx, tp, (uses_numa ? &nz : NULL), id, lp, &st_bf16 };
         blas_use_threads(lp, nthreads);
 
-        // One LIKWID marker region per timed repetition; warmup, verification
-        // and -T tune calls stay unmarked.  Covers the vendor rungs too,
-        // because the tag comes from the level id (see src/profiler.h).
-        const char *mtag = rung_marker(id);
         double t_total = 0.0; int done = 0;
         rung_dispatch(&r);                    // warmup
         double t0 = timestamp();
@@ -607,13 +625,23 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
             if (a->minutes > 0.0) {
                 if (timestamp() - t0 > a->minutes * 60.0) break;
             } else if (done >= reps) break;
-            ladder_marker_begin(mtag);
             rung_dispatch(&r);
-            ladder_marker_end(mtag);
             done++;
         }
         t_total = timestamp() - t0;
         if (done < 1) done = 1;
+
+        // ---- verify the matrix the timed loop actually left behind ----
+        // The pre-timed check above proves a fresh call is right; this one
+        // proves the *measured output* is (accumulation errors, stale tiles
+        // in the 2D grid, beta mishandling only show up here).  Outside the
+        // timed loop, so it never touches the time.
+        if (a->verify && ref) {
+            if (id == LVL_BF16)
+                bf16_verify(use_ctx, C0, &st_bf16);
+            else
+                verify_against(use_ctx, use_ctx->C, ref, "final C after timing");
+        }
 
         double gf = rung_gflops(ctx, t_total, done);
         printf("  %-32s %10.2f GFlop/s  (%d reps, %.3f s)\n",

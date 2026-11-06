@@ -34,8 +34,8 @@ typedef struct {
 // running CPU supports the instruction.
 int bf16_supported(void);
 
-// Stage Ap/Bp for ctx's problem (setup cost, deliberately outside timed /
-// marker regions).  Returns 0, or -1 when unsupported.
+// Stage Ap/Bp for ctx's problem (setup cost, deliberately outside timed
+// region).  Returns 0, or -1 when unsupported.
 int  bf16_prepare(gemm_ctx *c, bf16_state *s);
 
 // One timed call: the VDPBF16PS outer-product kernel over the staged inputs.
