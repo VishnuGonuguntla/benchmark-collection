@@ -40,11 +40,14 @@ int main(int argc, char **argv)
            GEMM_DATATYPE_NAME, nthreads);
     printf("shape: C[%zux%zu] = A[%zux%zu] x B[%zux%zu]   alpha=%g beta=%g\n",
            a.M, a.N, a.M, a.K, a.K, a.N, (double)a.alpha, (double)a.beta);
+    if (a.trans_b)
+        printf("B storage: transposed [%zux%zu], TransB=T (vendor rungs only)\n",
+               a.N, a.K);
     if (a.report || topo.n_nodes > 1) fputs(numa_describe(&topo), stdout);
-    
+
     gemm_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ladder_allocate(&ctx, a.M, a.N, a.K, a.init_constant);
+    ladder_allocate(&ctx, a.M, a.N, a.K, a.init_constant, a.trans_b);
     ctx.alpha = a.alpha;
     ctx.beta = a.beta;
 

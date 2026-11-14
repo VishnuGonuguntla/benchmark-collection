@@ -1,5 +1,6 @@
 #include "runner.h"
 #include "bf16.h"
+#include "levels.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,20 +39,31 @@ static GEMM_T grand(unsigned long long *s)
 static void fill_matrices(gemm_ctx *c, int constant);   /* fwd */
 
 // Public setup: allocate 64-byte-aligned A/B/C for the ctx and fill them.
-int ladder_allocate(gemm_ctx *c, size_t M, size_t N, size_t K, int constant)
+int ladder_allocate(gemm_ctx *c, size_t M, size_t N, size_t K, int constant,
+                    int trans_b)
 {
     c->M = M; c->N = N; c->K = K;
     c->A = (GEMM_T *)xalloc64(M * K * sizeof(GEMM_T));
     c->B = (GEMM_T *)xalloc64(K * N * sizeof(GEMM_T));
     c->C = (GEMM_T *)xalloc64(M * N * sizeof(GEMM_T));
+    c->Bt = NULL;
     fill_matrices(c, constant);
+    if (trans_b) {
+        GEMM_T *Bt = (GEMM_T *)xalloc64(N * K * sizeof(GEMM_T));
+        const GEMM_T *B = c->B;
+        #pragma omp parallel for schedule(static)
+        for (size_t j = 0; j < N; j++)
+            for (size_t k = 0; k < K; k++)
+                Bt[j * K + k] = B[k * N + j];
+        c->Bt = Bt;
+    }
     return 0;
 }
 
 void ladder_free(gemm_ctx *c)
 {
-    free(c->A); free(c->B); free(c->C);
-    c->A = c->B = c->C = NULL;
+    free(c->A); free(c->B); free(c->C); free(c->Bt);
+    c->A = c->B = c->C = c->Bt = NULL;
 }
 
 static void fill_matrices(gemm_ctx *c, int constant)
@@ -119,6 +131,8 @@ static void usage(const char *prog, int is_sweep)
     printf("  -v              verify each rung against the reference\n");
     printf("  -c <file>       append CSV rows to <file>\n");
     printf("  -R              NUMA topology + per-rung placement report\n");
+    printf("  -B              vendor rungs read B stored transposed [NxK]\n"
+           "                  (TransB=T, ldb=K); same C, V0-V5/BF16 unaffected\n");
     printf("\nThread count comes from the environment (Slurm/OMP_NUM_THREADS).\n");
 }
 
@@ -180,6 +194,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
         {"i", required_argument, 0, 'i'}, {"l", required_argument, 0, 'l'},
         {"T", required_argument, 0, 'T'}, {"c", required_argument, 0, 'c'},
         {"v", no_argument, 0, 'v'},       {"R", no_argument, 0, 'R'},
+        {"B", no_argument, 0, 'B'},
         {"help", no_argument, 0, 'h'},    {0,0,0,0}
     };
     memset(a, 0, sizeof(*a));
@@ -192,7 +207,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
     a->tiles = tiles_default();
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "hm:n:k:s:r:t:a:b:i:l:T:vc:Re:",
+    while ((opt = getopt_long(argc, argv, "hm:n:k:s:r:t:a:b:i:l:T:vc:Re:B",
                               lopts, NULL)) != -1) {
         switch (opt) {
         case 'h': usage(argv[0], is_sweep); return 1;
@@ -229,6 +244,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
             break;
         case 'v': a->verify = 1; break;
         case 'R': a->report = 1; break;
+        case 'B': a->trans_b = 1; break;
         case 'c': a->csv = optarg; break;
         case 'e': a->cap = atoi(optarg); break;
         default: usage(argv[0], is_sweep); return -1;
@@ -359,7 +375,7 @@ static void rung_dispatch(void *v)
     case LVL_V0: rung_v0_naive(r->ctx, r->t, NULL); break;
     case LVL_V1: rung_v1_block(r->ctx, r->t, NULL); break;
     case LVL_V2: rung_v2_micro(r->ctx, r->t, NULL); break;
-    case LVL_V3: rung_v2_micro(r->ctx, r->t, r->nz); break;
+    case LVL_V3: rung_v3_firsttouch(r->ctx, r->t, r->nz); break;
     case LVL_V4: rung_v4_repl(r->ctx, r->t, r->nz); break;
     case LVL_V5: rung_v5_grid(r->ctx, r->t, r->nz); break;
     case LVL_BF16: bf16_run(r->ctx, r->b16); break;
@@ -401,6 +417,27 @@ static int verify_against(const gemm_ctx *c, const GEMM_T *got,
     printf("    verify %-26s %s  (max rel err %.1e, %zu mismatches)\n",
            label, fails ? "FAIL" : "PASS", maxrel, fails);
     return fails ? -1 : 0;
+}
+
+// Expected C after `calls` successive gemm calls starting from C0.  Each call
+// is C = X + beta*C with X = alpha*A*B, and ref holds the one-call result
+// X + beta*C0, so the target is X*(1 + beta + .. + beta^(calls-1)) + beta^calls*C0.
+// Returns the number of non-finite targets (beta > 1 can overflow).
+static size_t expected_after_calls(const gemm_ctx *c, GEMM_T *expect,
+                                   const GEMM_T *ref, const GEMM_T *C0,
+                                   int calls)
+{
+    const double beta = (double)c->beta;
+    double S = 0.0, bn = 1.0;
+    for (int i = 0; i < calls; i++) { S += bn; bn *= beta; }
+    size_t n = c->M * c->N, bad = 0;
+    #pragma omp parallel for schedule(static) reduction(+:bad)
+    for (size_t i = 0; i < n; i++) {
+        double X = (double)ref[i] - beta * (double)C0[i];
+        expect[i] = (GEMM_T)(X * S + bn * (double)C0[i]);
+        if (!isfinite(expect[i])) bad++;
+    }
+    return bad;
 }
 
 // ---------------------------------------------------------------------------
@@ -494,8 +531,9 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
         if (!hand_selected) ref_lib = NULL;
     }
 
-    GEMM_T *ref = NULL;
+    GEMM_T *ref = NULL, *expect = NULL;
     if (a->verify) {
+        expect = (GEMM_T *)xalloc64(nC * sizeof(GEMM_T));
         ref = (GEMM_T *)xalloc64(nC * sizeof(GEMM_T));
         memcpy(ref, C0, nC * sizeof(GEMM_T));
         gemm_ctx rctx = *ctx; rctx.C = ref;
@@ -608,7 +646,7 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
                 // bf16 operand rounding makes the fp32/dgemm reference
                 // meaningless: compare against the kernel's own rounding
                 // corner check (as the old standalone -v did)
-                bf16_verify(use_ctx, C0, &st_bf16);
+                bf16_verify(use_ctx, C0, &st_bf16, 1);
             else
                 verify_against(use_ctx, use_ctx->C, ref, LEVEL_TABLE[id].name);
         }
@@ -629,6 +667,7 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
             done++;
         }
         t_total = timestamp() - t0;
+        const int calls = done + 1;           // warmup + timed repeats
         if (done < 1) done = 1;
 
         // ---- verify the matrix the timed loop actually left behind ----
@@ -638,9 +677,12 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
         // timed loop, so it never touches the time.
         if (a->verify && ref) {
             if (id == LVL_BF16)
-                bf16_verify(use_ctx, C0, &st_bf16);
+                bf16_verify(use_ctx, C0, &st_bf16, calls);
+            else if (expected_after_calls(use_ctx, expect, ref, C0, calls))
+                printf("    verify %-26s SKIPPED (C overflows after %d calls)\n",
+                       "final C after timing", calls);
             else
-                verify_against(use_ctx, use_ctx->C, ref, "final C after timing");
+                verify_against(use_ctx, use_ctx->C, expect, "final C after timing");
         }
 
         double gf = rung_gflops(ctx, t_total, done);
@@ -655,6 +697,7 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
     }
 
     if (ref) free(ref);
+    free(expect);
     stage_free(&st_spread);
     stage_free(&st_group);
     bf16_free(&st_bf16);

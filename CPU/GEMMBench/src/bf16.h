@@ -4,6 +4,7 @@
 #include "levels.h"
 
 // ---------------------------------------------------------------------------
+// 
 // V6/BF16: AVX512-BF16 (VDPBF16PS) GEMM rung for BF16 throughput runs,
 // ported from the standalone bf16_bench binary into the ladder.
 //
@@ -30,21 +31,27 @@ typedef struct {
     int    active;
 } bf16_state;
 
-// 1 = compiled with the AVX512-BF16 kernel, FP32 datatype build, and the
-// running CPU supports the instruction.
+/*
+1 = compiled with the AVX512-BF16 kernel, FP32 datatype build, and the
+running CPU supports the instruction.
+*/
 int bf16_supported(void);
 
-// Stage Ap/Bp for ctx's problem (setup cost, deliberately outside timed
-// region).  Returns 0, or -1 when unsupported.
-int  bf16_prepare(gemm_ctx *c, bf16_state *s);
+/*
+Stage Ap/Bp for ctx's problem (setup cost, deliberately outside timed region).  Returns 0, or -1 when unsupported.
+int bf16_prepare(gemm_ctx *c, bf16_state *s);
+*/
 
-// One timed call: the VDPBF16PS outer-product kernel over the staged inputs.
-int  bf16_run(const gemm_ctx *c, const bf16_state *s);
+/*
+One timed call: the VDPBF16PS outer-product kernel over the staged inputs.
+*/
+int bf16_run(const gemm_ctx *c, const bf16_state *s);
 
-// Corner check (top-left 8x8) against a double-precision reference that
-// replays the bf16 rounding of both operands, mirroring the old
-// bf16_bench -v: compares C against alpha*ref + beta*C0.
-int  bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s);
+/*
+Corner check (top-left 8x8) against a double-precision reference that replays the bf16 rounding of both operands, mirroring the old bf16_bench -v: compares C against alpha*ref + beta*C0.
+*/
+int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s,
+                 int calls);
 
 void bf16_free(bf16_state *s);
 

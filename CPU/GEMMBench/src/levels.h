@@ -15,7 +15,7 @@
 //                         row-contiguous vector FMA; no blocking, so it
 //                         falls apart once B stops fitting in cache
 //   V2 blocked microkernel  MC x NC x KC blocking + MRK x NRK register tile
-//                         + packed A panel + omp simd (runtime -T tiles)
+//                         + packed A and B panels + omp simd (runtime -T tiles)
 //   V3 + NUMA first-touch same kernel; A/B/C restaged with pinned ranks
 //                         (spread across nodes) so pages sit where they
 //                         are computed
@@ -48,6 +48,8 @@ typedef struct {
     size_t M, N, K;
     GEMM_T alpha, beta;
     GEMM_T *A, *B, *C;
+    GEMM_T *Bt;       // B transposed, [N,K] row-major; NULL = use B with NoTrans
+                      // (read by the vendor rungs only, see blas_run_gemm)
 } gemm_ctx;
 
 typedef struct {

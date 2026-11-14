@@ -54,14 +54,10 @@ static float bf2f(uint16_t b)  /* bfloat16 bit pattern -> float */
     uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f;
 }
 
-/* GCC has no _mm512_castsi512_bh; LLVM/icx does. Same 512-bit vector cast works on both. */
+/* Neither GCC nor clang/icx provide _mm512_castsi512_bh; a same-size vector cast works on both. */
 static inline __m512bh si2bh(__m512i v)
 {
-#if defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
-    return _mm512_castsi512_bh(v);
-#else
     return (__m512bh)v;
-#endif
 }
 
 static void *xalign64(size_t bytes)
@@ -164,14 +160,18 @@ int bf16_run(const gemm_ctx *c, const bf16_state *s)
     return 0;
 }
 
-int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s)
+int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s,
+                int calls)
 {
     /* corner check against a naive double bf16-arithmetic reference (the
        old bf16_bench -v): bf16 rounding makes a strict compare against the
        fp32/dgemm reference meaningless, so this checks the kernel against
-       its own operand rounding instead. */
+       its own operand rounding instead. 
+    */
     const size_t K = c->K;
     int bad = 0, checked = 0;
+    double S = 0.0, bn = 1.0;   /* `calls` accumulating calls from C0 */
+    for (int r = 0; r < calls; r++) { S += bn; bn *= (double)c->beta; }
     size_t mi = c->M < 8 ? c->M : 8, nj = c->N < 8 ? c->N : 8;
     for (size_t i = 0; i < mi; i++) {
         for (size_t j = 0; j < nj; j++) {
@@ -185,8 +185,8 @@ int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s)
                     : 0.0;
                 sref += d0 * b0 + d1 * b1;
             }
-            double expect = (double)c->alpha * sref
-                          + (double)c->beta * (double)C0[i * c->N + j];
+            double expect = (double)c->alpha * sref * S
+                          + bn * (double)C0[i * c->N + j];
             double got = (double)c->C[i * c->N + j];
             double scale = expect < 0 ? -expect : expect;
             if (scale < 1) scale = 1;
@@ -220,9 +220,10 @@ int bf16_run(const gemm_ctx *c, const bf16_state *s)
     return -1;
 }
 
-int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s)
+int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s,
+                int calls)
 {
-    (void)c; (void)C0; (void)s;
+    (void)c; (void)C0; (void)s; (void)calls;
     return -1;
 }
 

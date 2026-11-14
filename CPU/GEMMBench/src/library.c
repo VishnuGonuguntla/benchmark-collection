@@ -192,6 +192,17 @@ int blas_run_gemm(blas_lib_t *lib, gemm_ctx *c, int nthreads)
     if (!lib || !lib->ok) return -1;
     blas_use_threads(lib, nthreads);
 
+    // -B: B is stored transposed ([N,K] row-major, so one output column of B
+    // is contiguous) and the library is told so.  Same C as the call below.
+    if (c->Bt) {
+        lib->gemm(GEMM_ROW_MAJOR, GEMM_OP_N, GEMM_OP_T,
+                  (int)c->M, (int)c->N, (int)c->K,
+                  c->alpha, c->A, (int)c->K,
+                  c->Bt, (int)c->K,
+                  c->beta, c->C, (int)c->N);
+        return 0;
+    }
+
     // Row-major: pass the problem through directly (no transpose trick
     // needed by the cblas layout argument).  int casts are safe: the
     // benchmark rejects shapes exceeding 2^31 per dimension up front.

@@ -36,6 +36,7 @@
 
 #define GEMM_ROW_MAJOR 101
 #define GEMM_OP_N      111
+#define GEMM_OP_T      112
 
 // Library slots; keep this order in step with the library rungs in levels.h.
 typedef enum {
@@ -132,6 +133,8 @@ int  blas_open(blas_lib_id id, blas_lib_t *lib);
 void blas_use_threads(blas_lib_t *lib, int nthreads);
 
 // Run C[M,N] = alpha*A*B + beta*C row-major through the loaded library.
+// When c->Bt is set, B is read from that transposed [N,K] copy with
+// TransB=Trans, ldb=K; otherwise from c->B with NoTrans, ldb=N.
 // Returns 0 on success.
 int  blas_run_gemm(blas_lib_t *lib, gemm_ctx *c, int nthreads);
 
