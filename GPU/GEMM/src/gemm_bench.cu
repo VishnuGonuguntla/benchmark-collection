@@ -9,8 +9,6 @@
 #include <time.h>
 #include <algorithm>
 
-using namespace std;
-
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -31,42 +29,42 @@ int main(int argc, char **argv)
   cudaDeviceProp prop;
   checkCuda(cudaGetDeviceProperties(&prop, device_id));
 
-  cout << HLINE;
-  cout << "GEMM optimization-ladder benchmark (" << GEMM_DT_NAME << ", "
+  std::cout << HLINE;
+  std::cout << "GEMM optimization-ladder benchmark (" << GEMM_DT_NAME << ", "
 #ifdef _HIP
        << "HIP/ROCm"
 #else
        << "CUDA"
 #endif
-       << "):" << endl << HLINE;
-  cout << "Summary:" << endl
-       << "GPU ID: "      << gpu_id << endl
+       << "):" << std::endl << HLINE;
+  std::cout << "Summary:" << std::endl
+       << "GPU ID: "      << gpu_id << std::endl
 #ifdef _HIP
-       << "HIP device: "  << device_id << endl
+       << "HIP device: "  << device_id << std::endl
 #endif
-       << "Device Name: " << prop.name << endl
+       << "Device Name: " << prop.name << std::endl
        << "Shape: C(" << M << "x" << N << ") = A(" << M << "x" << K
-       << ") * B(" << K << "x" << N << ")" << endl;
+       << ") * B(" << K << "x" << N << ")" << std::endl;
   if (args.target_minutes > 0.0)
-    cout << "Mode: time-based (" << args.target_minutes << " min per level)" << endl;
+    std::cout << "Mode: time-based (" << args.target_minutes << " min per level)" << std::endl;
   else
-    cout << "Repeats per level: " << args.repeats << endl;
-  cout << "Init mode: " << (args.init_mode == INIT_RANDOM ? "random" : "constant") << endl;
-  cout << "Levels (compiled): ";
+    std::cout << "Repeats per level: " << args.repeats << std::endl;
+  std::cout << "Init mode: " << (args.init_mode == INIT_RANDOM ? "random" : "constant") << std::endl;
+  std::cout << "Levels (compiled): ";
   {
     std::vector<int> lv = selected_levels(args.levels, prop);
-    for (size_t i = 0; i < lv.size(); i++) cout << (i ? "," : "") << lv[i];
+    for (size_t i = 0; i < lv.size(); i++) std::cout << (i ? "," : "") << lv[i];
     if ((args.levels == 0 || ((args.levels >> LEVEL_BLAS) & 1)) &&
         ((LEVEL_MASK >> LEVEL_BLAS) & 1))
-      cout << (lv.empty() ? "" : ",") << "blas";
+      std::cout << (lv.empty() ? "" : ",") << "blas";
   }
-  cout << endl;
-  cout << "Datatype: " << GEMM_DT_NAME
+  std::cout << std::endl;
+  std::cout << "Datatype: " << GEMM_DT_NAME
 #ifdef ENABLE_V5
      << " (tensor-core level enabled)"
 #endif
-       << endl;
-  cout << HLINE;
+       << std::endl;
+  std::cout << HLINE;
 
   cublasHandle_t handle;
   checkCublas(cublasCreate(&handle));
@@ -83,9 +81,9 @@ int main(int argc, char **argv)
   size_t bytesA = M * K * sizeof(STORAGE);
   size_t bytesB = K * N * sizeof(STORAGE);
   size_t bytesC = M * N * sizeof(ACCUM);
-  cout << "Allocating device buffers: A " << bytesA / 1e9 << " GB + B "
+  std::cout << "Allocating device buffers: A " << bytesA / 1e9 << " GB + B "
        << bytesB / 1e9 << " GB + C " << bytesC / 1e9 << " GB (x"
-       << (args.verify ? 3 : 2) << " copies of C)" << endl << HLINE;
+       << (args.verify ? 3 : 2) << " copies of C)" << std::endl;
 
   STORAGE *d_A, *d_B;
   ACCUM   *d_C, *d_C0, *d_Cref = nullptr;
@@ -131,9 +129,9 @@ int main(int argc, char **argv)
   // ---------------------------------------------------------------------------
   // Output
   // ---------------------------------------------------------------------------
-  cout << HLINE;
+  // std::cout << HLINE;
   print_table(rows, false);
-  cout << HLINE;
+  // std::cout << HLINE;
   if (args.csv_path) write_csv(args.csv_path, rows);
 
   checkCuda(cudaFree(d_A));
