@@ -23,7 +23,9 @@
 //                         and a socket-local replica of B per NUMA node
 //   V5 + 2D tile grid     V4 with per-node P x Q thread grid: row x column
 //                         bands maximize B/A panel reuse in LLC
-//   V6 BF16 outer         AVX512-BF16 (VDPBF16PS) outer product, fp32 I/O
+//   V6 2D NUMA tiles      node row bands + P x Q thread grid inside each node;
+//                         first-touch follows the same tiles, B per node
+//   V7 BF16 outer         AVX512-BF16 (VDPBF16PS) outer product, fp32 I/O
 //                         (FP32 builds only; src/bf16.c; skipped at run time
 //                         on CPUs without AVX512_BF16)
 //
@@ -82,9 +84,10 @@ int rung_v5_grid(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
 #define LVL_V3 3
 #define LVL_V4 4
 #define LVL_V5 5
-#define LVL_BF16 6                 // AVX512-BF16 rung (FP32 datatype builds)
+#define LVL_V6 6
+#define LVL_BF16 7                 // AVX512-BF16 rung (FP32 datatype builds)
 
-#define LVL_LIB_FIRST  7
+#define LVL_LIB_FIRST  8
 #define LVL_LIB_SLOTS  3                 // == LIB_COUNT in library.h
 #define LVL_MKL        (LVL_LIB_FIRST + 0)
 #define LVL_AOCL       (LVL_LIB_FIRST + 1)

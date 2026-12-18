@@ -118,7 +118,8 @@ int bf16_run(const gemm_ctx *c, const bf16_state *s)
     GEMM_T *C = c->C;
     const __m512 valpha = _mm512_set1_ps(c->alpha);
     const __m512 vbeta  = _mm512_set1_ps(c->beta);
-    const int scale = (c->alpha != (GEMM_T)1.0f) || (c->beta != (GEMM_T)0.0f);
+    const int has_beta = (c->beta != (GEMM_T)0.0f);   // loop-invariant flags
+    const int scale    = has_beta || (c->alpha != (GEMM_T)1.0f);
 
     #pragma omp parallel
     {

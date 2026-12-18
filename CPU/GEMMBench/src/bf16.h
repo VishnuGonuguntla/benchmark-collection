@@ -25,7 +25,7 @@
 // ---------------------------------------------------------------------------
 
 typedef struct {
-    GEMM_T   *Ap;       // copy of A, K padded to whole bf16 pairs
+    uint16_t *Ap;       // A converted to bf16, K padded to whole pairs: Ap[i][2p],Ap[i][2p+1]
     uint16_t *Bp;       // pair-packed B: Bp[jb][p][lane]{b[2p][n], b[2p+1][n]}
     size_t Kp, npairs, njb;
     int    active;
@@ -39,8 +39,8 @@ int bf16_supported(void);
 
 /*
 Stage Ap/Bp for ctx's problem (setup cost, deliberately outside timed region).  Returns 0, or -1 when unsupported.
-int bf16_prepare(gemm_ctx *c, bf16_state *s);
 */
+int bf16_prepare(gemm_ctx *c, bf16_state *s);
 
 /*
 One timed call: the VDPBF16PS outer-product kernel over the staged inputs.

@@ -105,6 +105,7 @@ int rung_v1_block(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
     (void)t; (void)nz;
     const size_t M = c->M, N = c->N, K = c->K;
     const GEMM_T alpha = c->alpha, beta = c->beta;
+    const int scale_c = (beta != (GEMM_T)1.0);   // loop-invariant flag
     const GEMM_T *A = c->A, *B = c->B;
     GEMM_T *C = c->C;
 
@@ -122,7 +123,7 @@ int rung_v1_block(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
         for (size_t i = r0; i < r1; i++) {
             GEMM_T *crow = C + i * N;
             const GEMM_T *arow = A + i * K;
-            if (beta != (GEMM_T)1.0) {
+            if (scale_c) {
 #ifdef _OPENMP
                 #pragma omp simd
 #endif
