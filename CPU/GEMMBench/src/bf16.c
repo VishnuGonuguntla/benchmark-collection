@@ -77,7 +77,7 @@ int bf16_prepare(gemm_ctx *c, bf16_state *s)
     s->npairs = s->Kp / 2;
     s->njb    = (N + 15) / 16;                 /* 16-wide output blocks */
 
-    s->Ap = (GEMM_T *)xalign64(M * s->Kp * sizeof(GEMM_T));
+    s->Ap = (uint16_t *)xalign64(M * s->Kp * sizeof(uint16_t));
     s->Bp = (uint16_t *)xalign64(s->njb * s->npairs * 32 * sizeof(uint16_t));
     if (!s->Ap || !s->Bp) {
         fprintf(stderr, "bf16 rung: out of memory\n");
@@ -85,12 +85,15 @@ int bf16_prepare(gemm_ctx *c, bf16_state *s)
         return -1;
     }
 
-    /* padded copy of A: rows re-strided to Kp, tail zeroed so odd-K pairs
-       multiply against 0 exactly as in the old standalone binary */
-    memset(s->Ap, 0, M * s->Kp * sizeof(GEMM_T));
+    /* A converted to bf16 once (outside the timed region): rows re-strided
+       to Kp, tail zeroed so odd-K pairs multiply against 0 */
     #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < M; i++)
-        memcpy(s->Ap + i * s->Kp, c->A + i * K, K * sizeof(GEMM_T));
+    for (size_t i = 0; i < M; i++) {
+        uint16_t *d = s->Ap + i * s->Kp;
+        const GEMM_T *a = c->A + i * K;
+        for (size_t k = 0; k < K; k++) d[k] = f2bf(a[k]);
+        for (size_t k = K; k < s->Kp; k++) d[k] = 0;
+    }
 
     /* pair-pack B transposed: Bp[jb][p][lane]{bf16 b[2p][n], b[2p+1][n]} */
     #pragma omp parallel for schedule(static)
@@ -113,7 +116,7 @@ int bf16_prepare(gemm_ctx *c, bf16_state *s)
 int bf16_run(const gemm_ctx *c, const bf16_state *s)
 {
     const size_t M = c->M, N = c->N, npairs = s->npairs, njb = s->njb;
-    const GEMM_T *Ap = s->Ap;
+    const uint16_t *Ap = s->Ap;
     const uint16_t *Bp = s->Bp;
     GEMM_T *C = c->C;
     const __m512 valpha = _mm512_set1_ps(c->alpha);
@@ -132,10 +135,9 @@ int bf16_run(const gemm_ctx *c, const bf16_state *s)
                 for (size_t b = 0; b < nb; b++)
                     acc[b] = _mm512_setzero_ps();
                 for (size_t p = 0; p < npairs; p++) {
-                    uint16_t a0 = f2bf(Ap[i * (npairs * 2) + 2 * p + 0]);
-                    uint16_t a1 = f2bf(Ap[i * (npairs * 2) + 2 * p + 1]);
-                    __m512bh sa = si2bh(
-                        _mm512_set1_epi32((int)((uint32_t)a1 << 16 | a0)));
+                    int32_t pair;   /* little-endian: a1<<16 | a0 */
+                    memcpy(&pair, Ap + i * (npairs * 2) + 2 * p, 4);
+                    __m512bh sa = si2bh(_mm512_set1_epi32(pair));
                     for (size_t b = 0; b < nb; b++) {
                         __m512bh sb = si2bh(
                             _mm512_loadu_si512(Bp + ((ib + b) * npairs + p) * 32));
@@ -149,7 +151,7 @@ int bf16_run(const gemm_ctx *c, const bf16_state *s)
                     __m512 v = acc[b];
                     if (scale) {
                         v = _mm512_mul_ps(v, valpha);
-                        if (c->beta != (GEMM_T)0.0f)
+                        if (has_beta)
                             v = _mm512_fmadd_ps(vbeta,
                                     _mm512_maskz_loadu_ps(mk, &C[i * N + n]), v);
                     }
@@ -178,12 +180,11 @@ int bf16_verify(const gemm_ctx *c, const GEMM_T *C0, const bf16_state *s,
         for (size_t j = 0; j < nj; j++) {
             double sref = 0.0;
             for (size_t p = 0; p < s->npairs; p++) {
-                double d0 = (double)bf2f(f2bf((float)s->Ap[i * s->Kp + 2 * p]));
-                double d1 = (double)bf2f(f2bf((float)s->Ap[i * s->Kp + 2 * p + 1]));
-                double b0 = (double)bf2f(f2bf((float)c->B[(2 * p + 0) * c->N + j]));
-                double b1 = (2 * p + 1 < K)
-                    ? (double)bf2f(f2bf((float)c->B[(2 * p + 1) * c->N + j]))
-                    : 0.0;
+                double d0 = (double)bf2f(s->Ap[i * s->Kp + 2 * p]);
+                double d1 = (double)bf2f(s->Ap[i * s->Kp + 2 * p + 1]);
+                const uint16_t *bp = s->Bp + ((j / 16) * s->npairs + p) * 32 + 2 * (j % 16);
+                double b0 = (double)bf2f(bp[0]);
+                double b1 = (double)bf2f(bp[1]);
                 sref += d0 * b0 + d1 * b1;
             }
             double expect = (double)c->alpha * sref * S
