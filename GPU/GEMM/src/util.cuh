@@ -170,7 +170,7 @@ static inline std::string cpad(const std::string &s, int w) {
 static inline void print_table(const std::vector<LevelRow> &rows, bool show_shape)
 {
   using namespace std;
-  cout << left << fixed;
+  std::cout << left << fixed;
 
   double blas_tflops = 0.0;
   for (const LevelRow &r : rows)
@@ -191,52 +191,58 @@ static inline void print_table(const std::vector<LevelRow> &rows, bool show_shap
 #ifdef PEAK_TFLOPS
   hl += string(8, '-') + "+";
 #endif
-  if (metrics)           hl += string(48, '-') + "+";
-
-  cout << hl << "\n| " << lpad("Level", W_LVL) << " |";
-  if (show_shape) cout << " " << cpad("M x N x K", 20) << " |";
-  cout << " " << cpad("Time (s)", 9) << " |"
+  if (metrics)
+  {
+    hl += string(10, '-') + "+";
+    hl += string(11, '-') + "+";
+    hl += string(9, '-') + "+";
+    hl += string(11, '-') + "+";
+    hl += string(9, '-') + "+";
+  }
+  std::cout << hl << "\n| " << lpad("Level", W_LVL) << " |";
+  if (show_shape) std::cout << " " << cpad("M x N x K", 20) << " |";
+  std::cout << " " << cpad("Time (s)", 9) << " |"
        << " " << cpad("Reps", 7) << " |"
        << " " << cpad("TFlop/s", 11) << " |";
-  if (blas_tflops > 0.0) cout << " " << cpad("% BLAS", 7) << " |";
+  if (blas_tflops > 0.0) std::cout << " " << cpad("% BLAS", 7) << " |";
 #ifdef PEAK_TFLOPS
-  cout << " " << cpad("% Peak", 6) << " |";
+  std::cout << " " << cpad("% Peak", 6) << " |";
 #endif
-  if (metrics) cout << " " << cpad("Power W", 8) << " |"
+  if (metrics) std::cout << " " << cpad("Power W", 8) << " |"
                       " " << cpad("Clock MHz", 9) << " |"
                       " " << cpad("Temp C", 7) << " |"
                       " " << cpad(GpuMonitor::util_label(), 9) << " |"
                       " " << cpad("Mem %", 7) << " |";
-  cout << "\n" << hl << "\n";
+  std::cout << "\n" << hl << "\n";
 
   for (const LevelRow &r : rows) {
     ostringstream shape;
     shape << r.M << "x" << r.N << "x" << r.K;
-    cout << "| " << lpad(r.level, W_LVL) << " |";
-    if (show_shape) cout << " " << lpad(shape.str(), 20) << " |";
-    cout << " " << lpad(dstr(r.time_s, 4), 9) << " |"
+    std::cout << "| " << lpad(r.level, W_LVL) << " |";
+    if (show_shape) std::cout << " " << lpad(shape.str(), 20) << " |";
+    std::cout << " " << lpad(dstr(r.time_s, 4), 9) << " |"
          << " " << lpad(to_string(r.repeats), 7) << " |"
          << " " << lpad(dstr(r.tflops, 3), 11) << " |";
     if (blas_tflops > 0.0)
-      cout << " " << lpad(dstr(100.0 * r.tflops / blas_tflops, 1), 7) << " |";
+      std::cout << " " << lpad(dstr(100.0 * r.tflops / blas_tflops, 1), 7) << " |";
 #ifdef PEAK_TFLOPS
-    cout << " " << lpad(dstr(100.0 * r.tflops / (double)(PEAK_TFLOPS), 1), 6) << " |";
+    std::cout << " " << lpad(dstr(100.0 * r.tflops / (double)(PEAK_TFLOPS), 1), 6) << " |";
 #endif
 #ifdef METRICS
     if (metrics && r.has_metrics)
-      cout << " " << lpad(dstr(r.power, 1), 8) << " |"
+      std::cout << " " << lpad(dstr(r.power, 1), 8) << " |"
            << " " << lpad(dstr(r.clock, 1), 9) << " |"
            << " " << lpad(dstr(r.temp, 1), 7) << " |"
            << " " << lpad(dstr(r.gpu_util, 1), 9) << " |"
            << " " << lpad(dstr(r.mem_util, 1), 7) << " |";
     else if (metrics)
-      cout << " " << lpad("-", 8) << " |" << " " << lpad("-", 9) << " |"
+      std::cout << " " << lpad("-", 8) << " |" << " " << lpad("-", 9) << " |"
            << " " << lpad("-", 7) << " |" << " " << lpad("-", 9) << " |"
            << " " << lpad("-", 7) << " |";
 #endif
-    cout << "\n";
+    std::cout << "\n";
   }
-  cout << hl << "\n";
+  std::cout << hl << "\n";
 }
 
 // CSV writer (used with -c <file>); one row per level.

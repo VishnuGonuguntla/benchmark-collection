@@ -70,7 +70,8 @@ no FP64 tensor cores; the ladder ends at V4).
 | **V2** register tiling | BM×BN block tile + TM×TN register micro-tile | every shared read feeds TM·TN FMAs | shape must divide the tile |
 | **V3** + prefetch | padded shared tiles; next K-tile staged in registers during compute | bank-conflict avoidance + latency hiding | shape must divide the tile |
 | **V4** tuned SIMT | double-buffered shared memory, 4-wide vectorized loads, transposed B tile, 128×128 tiles | practical CUDA-core ceiling | shape must divide the tile |
-| **V5** tensor cores | WMMA / rocWMMA: fp16→fp32 (both) or TF32 (NVIDIA) | matrix units | 16×16 fragments |
+| **V5** copy_async | SIMT, multi-stage `cp.async` pipeline | async global→shared copies | shape must divide the tile |
+| **V6** tensor cores | WMMA / rocWMMA: TF32 on FP32 builds (operands rounded with `__float_to_tf32`), fp16→fp32 and a BF16 variant (`-T`) on FP16 builds, DMMA on FP64 | matrix units | 16×16 fragments |
 | **BLAS** | `cublasGemmEx` / `hipblasGemmEx` | vendor reference | on NVIDIA FP32, both an exact-FP32 and a fast-TF32 row are measured |
 
 Levels V2–V4 are instantiated for a curated set of tile configurations
@@ -93,7 +94,7 @@ device's shared-memory limit are skipped with a notice.
 | `-r <int>` | Iterations per level | `NTIMES` / `SWEEPNTIMES` |
 | `-t <double>` | Minutes per level, `0` = use `-r` | `0` |
 | `-i <mode>` | `random` or `constant` data init | `random` |
-| `-l <list>` | Runtime subset of compiled levels: `0..5`, `blas`, `all` | all compiled |
+| `-l <list>` | Runtime subset of compiled levels: `0..6`, `blas`, `all` | all compiled |
 | `-T <int\|tune\|help>` | Tile configuration per level, autotune, or list options | per-level default |
 | `-v` | Verify every level against the exact vendor result (PASS/FAIL) | off |
 | `-c <file>` | Append one CSV row per level (for `postprocess.ipynb`) | — |
@@ -188,3 +189,5 @@ Heavily inspired by: https://github.com/hma02/cublasgemm-benchmark/tree/master
 * [OpenAI gemm](https://github.com/openai/openai-gemm)
 * [Useful nvidia-smi Queries](http://nvidia.custhelp.com/app/answers/detail/a_id/3751/~/useful-nvidia-smi-queries)
 * [TheBandwidthBenchmark](https://github.com/RRZE-HPC/TheBandwidthBenchmark) — portability layer inspiration
+
+> Note: the ladder was renumbered (V5 = copy_async, V6 = tensor cores). Result folders produced earlier use the old numbering (V5 = tensor, V6 = copy_async).

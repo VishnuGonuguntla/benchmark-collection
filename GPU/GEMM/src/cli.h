@@ -4,7 +4,7 @@
 // CLI argument parsing for the GEMM optimization-ladder benchmark.
 // Inspired by TheBandwidthBenchmark/src/cli.c / cli.h
 // Header-only (static functions) so it can be included by both
-// gemm.cu and gemm_sweep.cu without ODR violations.
+// gemm_bench.cu and gemm_sweep.cu without ODR violations.
 
 #include <ctype.h>
 #include <errno.h>
@@ -47,6 +47,7 @@
 #  define DEFAULT_TARGET_MINUTES 0.0
 #endif
 
+extern size_t repeats;
 // ---------------------------------------------------------------------------
 // Argument struct
 // ---------------------------------------------------------------------------
@@ -80,7 +81,7 @@ static void printHelp(const char *prog, int is_sweep)
 {
     printf("Usage: %s [options]\n\n", prog);
     printf("Computes C[MxN] = alpha*A[MxK]*B[KxN] + beta*C and benchmarks\n"
-           "the optimization ladder V0..V5 plus the vendor BLAS.\n\n");
+           "the optimization ladder V0..V6 plus the vendor BLAS.\n\n");
     printf("Options:\n");
     printf("  -h              Show this help text\n");
     printf("  -d <int>        GPU device ID (default: 0)\n");
@@ -103,7 +104,7 @@ static void printHelp(const char *prog, int is_sweep)
            "                  0 = use -r (fixed repeats), >0 = time-based (default: %.1f)\n",
            DEFAULT_TARGET_MINUTES);
     printf("  -i <mode>       Data initialisation: 'random' or 'constant' (default: random)\n");
-    printf("  -l <list>       Comma-separated levels to run: 0..5 or 'blas' (default: all compiled)\n");
+    printf("  -l <list>       Comma-separated levels to run: 0..6 or 'blas' (default: all compiled)\n");
     printf("                  e.g. -l 2,3,blas ; 'all' selects every compiled level\n");
     printf("  -T <int|tune|help>  Tile configuration index for the SIMT tiled levels\n"
            "                  (see '-T help'), or 'tune' to try every compiled\n"
@@ -152,9 +153,9 @@ static unsigned parseLevelList(const char *arg)
     char *tok = strtok(buf, ",");
     while (tok) {
         if (!strcmp(tok, "all")) mask = 0x7F;
-        else if (!strcmp(tok, "blas") || !strcmp(tok, "6")) mask |= 1u << 6;
-        else if (strlen(tok) == 1 && tok[0] >= '0' && tok[0] <= '5') mask |= 1u << (tok[0] - '0');
-        else { fprintf(stderr, "Invalid level token in -l: '%s' (use 0..5, blas, all)\n", tok); exit(EXIT_FAILURE); }
+        else if (!strcmp(tok, "blas")) mask |= 1u << 7;
+        else if (strlen(tok) == 1 && tok[0] >= '0' && tok[0] <= '6') mask |= 1u << (tok[0] - '0');
+        else { fprintf(stderr, "Invalid level token in -l: '%s' (use 0..6, blas, all)\n", tok); exit(EXIT_FAILURE); }
         tok = strtok(NULL, ",");
     }
     return mask;

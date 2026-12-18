@@ -11,7 +11,8 @@ CPU_dir = CPU
 GPU_dir = GPU
 
 IMB_dir = $(CPU_dir)/IMB
-DGEMM_dir = $(CPU_dir)/DGEMMBench
+GEMM_CPU_dir = $(CPU_dir)/GEMM
+GEMM_GPU_dir = $(GPU_dir)/GEMM
 TheBandwidthBenchmark_dir = $(CPU_dir)/TheBandwidthBenchmark
 CpuHPL_dir = $(INTEL_MKL_PATH)/benchmarks/linpack
 CpuHPCG_dir = $(INTEL_MKL_PATH)/benchmarks/hpcg
@@ -25,8 +26,11 @@ all: IMB DGEMMBench TheBandwidthBenchmark CpuHPL CpuHPCG GpuStream GpuHPL GpuHPC
 IMB:
 	make -C $(IMB_dir) -f Makefile IMB-MPI1
 
-DGEMM:
-	make -C $(DGEMM_dir) -f Makefile
+GEMM_CPU:
+	make -C $(GEMM_CPU_dir) -f Makefile
+
+GEMM_GPU:
+	make -C $(GEMM_GPU_dir) -f Makefile
 
 TheBandwidthBenchmark:
 	make -C $(TheBandwidthBenchmark_dir) -f Makefile
@@ -40,12 +44,12 @@ NvidiaBench:
 
 clean:
 	make -C $(IMB_dir) -f Makefile clean
-	make -C $(DGEMM_dir) -f Makefile clean
+	make -C $(GEMM_dir) -f Makefile clean
 	make -C $(TheBandwidthBenchmark_dir) -f Makefile clean
 	make -C $(GpuStream_dir) -f Makefile clean
 
 distclean:
 	make -C $(IMB_dir) -f Makefile distclean
-	make -C $(DGEMM_dir) -f Makefile distclean
+	make -C $(GEMM_dir) -f Makefile distclean
 	make -C $(TheBandwidthBenchmark_dir) -f Makefile distclean
 	make -C $(GpuStream_dir) -f Makefile distclean

@@ -1,7 +1,7 @@
 #ifndef RUNNER_H
 #define RUNNER_H
 
-// Shared benchmark harness for gemm.cu and gemm_sweep.cu:
+// Shared benchmark harness for gemm_bench.cu and gemm_sweep.cu:
 // device resolution, vendor BLAS rung, per-level timing loops,
 // runtime tile selection (-T) with optional autotuning, and the
 // correctness pass (-v).  Header-only static functions, like cli.h.
@@ -101,6 +101,10 @@ static inline void blas_run(cublasHandle_t h, const LaunchArgs &a, bool allow_tf
   cublasGemmExCompute_t comp;
 #if defined(DTYPE_FP64)
   comp = CUBLAS_COMPUTE_64F;
+#elif defined(DTYPE_FP16) && !defined(_HIP)
+  // FP16 build: flag selects the pedantic compute type, which forbids
+  // tensor-core math -> FP16 data runs on the SM's CUDA cores (FP32 accumulate).
+  comp = (allow_tf32) ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
 #else
   comp = (allow_tf32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
 #endif
@@ -126,8 +130,8 @@ static inline bool v5_runtime_supported(const cudaDeviceProp &prop)
 #ifdef _HIP
   (void)prop; return true;          // wave ISA fixed at compile time (gfx908+)
 #else
-#  ifdef ENABLE_V5_TF32
-  return prop.major >= 8;           // TF32 fragments need Ampere+
+#  if defined(ENABLE_V5_TF32) || defined(ENABLE_V5_FP64)
+  return prop.major >= 8;           // TF32 / FP64 (DMMA) fragments need Ampere+
 #  else
   return prop.major >= 7;           // fp16 wmma needs Volta+
 #  endif
@@ -240,7 +244,7 @@ static inline int tune_tile(LevelInfo &li, cublasHandle_t h, LaunchArgs &a,
 
 // ---------------------------------------------------------------------------
 // Build the list of levels to run: user -l mask ∩ compiled levels.
-// V5 is additionally gated at runtime (needs a tensor-capable device).
+// V6 (tensor) is additionally gated at runtime (needs a tensor-capable device).
 // ---------------------------------------------------------------------------
 static inline std::vector<int> selected_levels(unsigned user_mask,
                                                const cudaDeviceProp &prop)
@@ -249,7 +253,7 @@ static inline std::vector<int> selected_levels(unsigned user_mask,
   for (int id = 0; id < LEVEL_BLAS; ++id) {   // BLAS handled separately
     if (user_mask && !((user_mask >> id) & 1)) continue;
     if (!level_compiled(id)) continue;
-    if (id == LEVEL_V5 && !v5_runtime_supported(prop)) continue; // sm70/80+, gfx908+
+    if (id == LEVEL_V6 && !v5_runtime_supported(prop)) continue; // sm70/80+, gfx908+
     out.push_back(id);
   }
   return out;
@@ -259,7 +263,11 @@ static inline std::string level_label(int id, int tile_idx, bool blas_tf32_row)
 {
   if (id == LEVEL_BLAS) {
 #ifndef _HIP
+#if defined(DTYPE_FP16)
+    return blas_tf32_row ? "cuBLAS (CUDA cores)" : "cuBLAS (tensor)";
+#else
     return blas_tf32_row ? "cuBLAS (TF32)" : "cuBLAS (library)";
+#endif
 #else
     return "hipBLAS (library)";
 #endif
@@ -325,7 +333,12 @@ static inline std::vector<LevelRow> run_ladder(LadderCtx &cx)
       (LEVEL_MASK >> LEVEL_BLAS) & 1) {
     bool tf32_ok = tf32_runtime_supported(*cx.prop);
     blas_rows.push_back(0);                 // exact FP32/FP64
+#if defined(DTYPE_FP16) && !defined(_HIP)
+    (void)tf32_ok;
+    blas_rows.push_back(1);                 // FP16: pedantic (CUDA-core) row
+#else
     if (tf32_ok) blas_rows.push_back(1);    // tensor-core cuBLAS row
+#endif
   }
 
   // -------- correctness pass against the exact vendor result -------------
@@ -411,7 +424,7 @@ static inline void print_tile_help()
   std::cout << "Compiled optimization levels and tile configurations (-T index):\n";
   for (int id = 0; id <= LEVEL_BLAS; ++id) {
     if (id == LEVEL_BLAS) {
-      std::cout << "  6  " << level_base_name(id) << " (no tile options)\n";
+      std::cout << "  blas  " << level_base_name(id) << " (no tile options)\n";
       continue;
     }
     LevelInfo li = get_level(id);

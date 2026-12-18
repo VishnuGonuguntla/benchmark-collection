@@ -9,7 +9,6 @@
 #include <time.h>
 #include <algorithm>
 
-using namespace std;
 
 // ---------------------------------------------------------------------------
 // Sweep over rectangular problem sizes: the base shape (M, N, K) given by
@@ -45,7 +44,7 @@ int main(int argc, char **argv)
        << (args.target_minutes > 0.0
              ? ("  minutes/level " + std::to_string(args.target_minutes))
              : ("  reps " + std::to_string(args.repeats)))
-       << endl;
+       << std::endl;
 
   cublasHandle_t handle;
   checkCublas(cublasCreate(&handle));
@@ -80,7 +79,7 @@ int main(int argc, char **argv)
     size_t bytesB = K * N * sizeof(STORAGE);
     size_t bytesC = M * N * sizeof(ACCUM);
     std::cout << "size " << M << "x" << N << "x" << K
-         << " footprint(A+B+C) " << (bytesA + bytesB + bytesC) / 1e9 << " GB" << endl;
+         << " footprint(A+B+C) " << (bytesA + bytesB + bytesC) / 1e9 << " GB" << std::endl;
 
     STORAGE *d_A, *d_B;
     ACCUM   *d_C, *d_C0;

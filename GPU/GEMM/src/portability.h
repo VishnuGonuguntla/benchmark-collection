@@ -2,7 +2,7 @@
 #define PORTABILITY_H
 
 // Inspired by TheBandwidthBenchmark/src/portability.h
-// Provides a portability layer so gemm.cu / gemm_sweep.cu compile with
+// Provides a portability layer so gemm_bench.cu / gemm_sweep.cu compile with
 // either nvcc (CUDA) or hipcc (HIP/ROCm).
 //
 // -D_NVCC  set by mk/include_<NVIDIA_GPU>.mk  → CUDA path
@@ -107,6 +107,7 @@ typedef hipDataType blasDataType_t;
 // ---------------------------------------------------------------------------
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <curand_kernel.h>
 #include <cublas_v2.h>
 #include <nvml.h>   // always included; used when -DMETRICS is set
@@ -147,10 +148,16 @@ typedef float ACCUM;
 //   - TENSOR=off  → never
 //   - FP16        → NVIDIA (WMMA) + AMD (rocWMMA, when headers installed)
 //   - FP32        → NVIDIA TF32 WMMA only (AMD has no tensor path for FP32)
-//   - FP64        → never
+//   - FP64        → NVIDIA FP64 tensor cores (DMMA via wmma 8x8x4, sm_80+);
+//                   never on AMD
 // ---------------------------------------------------------------------------
-#if !defined(TENSOR_OFF) && !defined(DTYPE_FP64)
-#  if defined(DTYPE_FP16) && (!defined(_HIP) || defined(HAVE_ROCWMA))
+#if !defined(TENSOR_OFF)
+#  if defined(DTYPE_FP64)
+#    if !defined(_HIP)
+#      define ENABLE_V5 1
+#      define ENABLE_V5_FP64 1
+#    endif
+#  elif defined(DTYPE_FP16) && (!defined(_HIP) || defined(HAVE_ROCWMA))
 #    define ENABLE_V5 1
 #  elif defined(DTYPE_FP32) && !defined(_HIP)
 #    define ENABLE_V5 1
@@ -159,7 +166,7 @@ typedef float ACCUM;
 #endif
 
 #if defined(TENSOR_ON) && !defined(ENABLE_V5)
-#  error "TENSOR=on requested but no tensor-core path exists for this backend/datatype (FP64 never; FP32 on AMD never; FP16 on AMD requires rocWMMA headers, see config.mk)."
+#  error "TENSOR=on requested but no tensor-core path exists for this backend/datatype (FP64 and FP32 on AMD never; FP16 on AMD requires rocWMMA headers, see config.mk)."
 #endif
 
 #endif // PORTABILITY_H
