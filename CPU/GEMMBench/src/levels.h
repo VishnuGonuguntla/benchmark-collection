@@ -33,7 +33,7 @@
 //                         kernels are not here, they are dlopen'd — see the
 //                         registry in library.h for what can be built in
 //
-// Runes 3-5 receive their buffers through the gemm_numa_ctx (staged copies);
+// Rungs 3-6 receive their buffers through the gemm_numa_ctx (staged copies);
 // the kernels themselves only differ in how B is picked and how the C plane
 // is tiled across ranks.
 // ---------------------------------------------------------------------------
@@ -50,7 +50,7 @@ typedef struct {
     size_t M, N, K;
     GEMM_T alpha, beta;
     GEMM_T *A, *B, *C;
-    GEMM_T *Bt;       // B transposed, [N,K] row-major; NULL = use B with NoTrans
+    GEMM_T *At;       // A transposed, [K,M] row-major; NULL = use A with NoTrans
                       // (read by the vendor rungs only, see blas_run_gemm)
 } gemm_ctx;
 
@@ -65,6 +65,12 @@ typedef struct {
     GEMM_T *Brep[NUMA_MAX_NODES];   // per-node replicas of B (V4/V5) or NULL
 } gemm_numa_ctx;
 
+// Thread count V2/V5 actually compute with for an M-row problem (shrinks
+// the OMP team once row bands get too thin to be worth the fork/join cost).
+// Staging must partition first-touch with this SAME count, or the rows a
+// thread computes won't be the rows it first-touched.
+int gemm_active_threads(size_t M, int nmax);
+
 // Every rung returns 0 on success.
 int rung_v0_naive(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
 int rung_v1_block(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
@@ -72,6 +78,20 @@ int rung_v2_micro(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
 int rung_v3_firsttouch(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
 int rung_v4_repl(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
 int rung_v5_grid(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
+int rung_v6_numa2d(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
+
+// V6 partition, shared by the kernel and by the first-touch staging.
+typedef struct {
+    size_t r0, r1, c0, c1;  // this rank's tile of C
+    int node, slot, cnt;    // owning node, rank within it, ranks on it
+    int q, Q;               // grid column and number of grid columns
+} gemm_tile;
+
+// Team size V6 uses for an M x N result; plan and staging must match it.
+int gemm_grid_threads(size_t M, size_t N, int nmax);
+// Tile of `rank` under a NUMA_MODE_GROUPED plan.
+void gemm_grid_tile(const numa_plan_t *pl, size_t M, size_t N, int rank,
+                    gemm_tile *out);
 
 // Level ids.  LVL_V0..LVL_BF16 are the hand-written rungs; from LVL_LIB_FIRST
 // up sit the vendor BLAS rungs, one slot per row of the registry in
@@ -93,7 +113,7 @@ int rung_v5_grid(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz);
 #define LVL_AOCL       (LVL_LIB_FIRST + 1)
 #define LVL_OPENBLAS   (LVL_LIB_FIRST + 2)
 
-#define LVL_HAND_COUNT LVL_LIB_FIRST     // hand-written rungs (V0..V5 + BF16)
+#define LVL_HAND_COUNT LVL_LIB_FIRST     // hand-written rungs (V0..V6 + BF16)
 #define LVL_COUNT      (LVL_LIB_FIRST + LVL_LIB_SLOTS)
 
 #define LVL_BIT(i) (1u << (i))

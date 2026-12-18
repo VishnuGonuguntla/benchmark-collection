@@ -34,7 +34,7 @@ typedef struct {
     int    verify;
     const char *csv;
     int    report;              // topology + per-rung footprint lines
-    int    trans_b;             // 1 = vendor rungs read B transposed (-B)
+    int    trans_a;             // 1 = vendor rungs read A transposed (-A)
     int    help;
 } ladder_args;
 
@@ -48,9 +48,9 @@ typedef struct {
 } ladder_row;
 
 // Allocate aligned A/B/C for ctx and initialize (random or constant fill).
-// With trans_b, also build Bt, the transposed [N,K] copy of B.
+// With trans_a, also build At, the transposed [K,M] copy of A.
 int  ladder_allocate(gemm_ctx *c, size_t M, size_t N, size_t K, int constant,
-                     int trans_b);
+                     int trans_a);
 void ladder_free(gemm_ctx *c);
 
 // -l/-T/-... parsing; returns 0, 1 (=print help), or -1 (error).

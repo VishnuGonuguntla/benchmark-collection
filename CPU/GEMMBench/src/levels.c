@@ -1,5 +1,6 @@
 #include "levels.h"
 #include "library.h"          // vendor rung registry
+#include "kernel.h"           // blocked micro-kernel (V2..V6)
 
 #include <stdlib.h>
 #include <string.h>
@@ -9,50 +10,6 @@
 #endif
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
-
-// ---------------------------------------------------------------------------
-// Compile-time register-tile extents, chosen for the vector width the
-// build's -march actually enables:
-//   AVX-512: fp64 4x16, fp32 4x32      AVX2/baseline: fp64 4x8, fp32 4x16
-// Like the GPU ladder's TM/TN, the micro-kernel accumulators must be
-// constant-bounded to live in vector registers; MC/NC/KC remain
-// runtime-tunable via -T.
-// ---------------------------------------------------------------------------
-#if defined(__AVX512F__)
-// 8 rows x 3 zmm = 24 accumulators (+3 B vectors + 1 broadcast) of the 32 zmm
-// registers: 24 FMAs per k step against 3 vector loads + 8 broadcasts, enough
-// independent chains to hide the FMA latency on 2 FMA ports.
-#  define MRK 8
-#  ifdef DATATYPE_FP32
-#    define NRK 48
-#  else
-#    define NRK 24
-#  endif
-#else
-#  define MRK 4
-#  ifdef DATATYPE_FP32
-#    define NRK 16
-#  else
-#    define NRK 8
-#  endif
-#endif
-
-// Thread-local packing scratch: packed A (MC x KC) and packed B (KC x NC),
-// 64-byte aligned, grown on demand.
-static _Thread_local GEMM_T *tls_ab = NULL, *tls_bb = NULL;
-static _Thread_local size_t  tls_ab_cap = 0, tls_bb_cap = 0;
-
-static GEMM_T *grow_scratch(GEMM_T **buf, size_t *cap, size_t elems)
-{
-    if (*cap < elems) {
-        free(*buf);
-        *buf = NULL; *cap = 0;
-        size_t bytes = (elems * sizeof(GEMM_T) + 63) & ~(size_t)63;
-        if (posix_memalign((void **)buf, 64, bytes) != 0) return NULL;
-        *cap = elems;
-    }
-    return *buf;
-}
 
 // Row band owned by rank r of a team of nt threads.
 static void rank_rowband(size_t M, int r, int nt, size_t *r0, size_t *r1)
@@ -143,125 +100,11 @@ int rung_v1_block(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
     }
     return 0;
 }
-/* 
---------------------------------------------------------------------------- 
-
-V2/V3 micro-kernel (GotoBLAS/BLIS structure): per-thread row band,
-MC/NC/KC cache blocking, and an MRK x NRK register tile fed from packed,
-zero-padded panels:
-  packed A  [MC/MRK][km][MRK]  (alpha folded in)  -> contiguous broadcasts
-  packed B  [NC/NRK][km][NRK]                     -> contiguous vector loads
-Padding makes the compute loop branch-free for every tile; only the C
-load/store of boundary tiles is masked.  Loop order jj (B micro-panel,
-stays in L1) outside, ii (A micro-panels, stream from L2) inside.
----------------------------------------------------------------------------
-*/
-static inline void micro_tile(size_t km, const GEMM_T *restrict Ap,
-                              const GEMM_T *restrict Bp, GEMM_T g[MRK][NRK])
-{
-    for (size_t k = 0; k < km; k++) {
-        const GEMM_T *bk = Bp + k * NRK;
-        const GEMM_T *ak = Ap + k * MRK;
-        for (int m = 0; m < MRK; m++) {
-            const GEMM_T av = ak[m];
-#ifdef _OPENMP
-            #pragma omp simd
-#endif
-            for (int n = 0; n < NRK; n++)
-                g[m][n] += av * bk[n];
-        }
-    }
-}
-
-static void micro_range(const GEMM_T *A, const GEMM_T *B, GEMM_T *C,
-                        size_t N, size_t K,
-                        size_t r0, size_t r1, size_t c0, size_t c1,
-                        GEMM_T alpha, GEMM_T beta, const gemm_tiles *t)
-{
-    // blocking extents rounded up to whole register tiles
-    const size_t MC = ((size_t)t->MC + MRK - 1) / MRK * MRK;
-    const size_t NC = ((size_t)t->NC + NRK - 1) / NRK * NRK;
-    const size_t KC = (size_t)t->KC;
-    GEMM_T *Ab = grow_scratch(&tls_ab, &tls_ab_cap, MC * KC);
-    GEMM_T *Bb = grow_scratch(&tls_bb, &tls_bb_cap, NC * KC);
-    if (!Ab || !Bb) return;
-
-    for (size_t ib = r0; ib < r1; ib += MC) {
-        const size_t im = MIN(MC, r1 - ib);
-        for (size_t kb = 0; kb < K; kb += KC) {
-            const size_t km = MIN(KC, K - kb);
-
-            /* pack A: micro-panels of MRK rows, k-major, alpha folded in */
-            for (size_t ii = 0; ii < im; ii += MRK) {
-                GEMM_T *dst = Ab + (ii / MRK) * km * MRK;
-                for (int m = 0; m < MRK; m++) {
-                    if (ii + (size_t)m < im) {
-                        const GEMM_T *src = A + (ib + ii + m) * K + kb;
-                        for (size_t k = 0; k < km; k++)
-                            dst[k * MRK + m] = alpha * src[k];
-                    } else {
-                        for (size_t k = 0; k < km; k++)
-                            dst[k * MRK + m] = 0;
-                    }
-                }
-            }
-
-            for (size_t jb = c0; jb < c1; jb += NC) {
-                const size_t jm = MIN(NC, c1 - jb);
-
-                /* pack B: micro-panels of NRK columns, zero-padded */
-                for (size_t jj = 0; jj < jm; jj += NRK) {
-                    const size_t nn = MIN((size_t)NRK, jm - jj);
-                    GEMM_T *dst = Bb + (jj / NRK) * km * NRK;
-                    for (size_t k = 0; k < km; k++) {
-                        const GEMM_T *src = B + (kb + k) * N + jb + jj;
-                        GEMM_T *d = dst + k * NRK;
-                        size_t n = 0;
-                        for (; n < nn; n++) d[n] = src[n];
-                        for (; n < NRK; n++) d[n] = 0;
-                    }
-                }
-
-                for (size_t jj = 0; jj < jm; jj += NRK) {
-                    const size_t nn = MIN((size_t)NRK, jm - jj);
-                    const GEMM_T *Bp = Bb + (jj / NRK) * km * NRK;
-                    for (size_t ii = 0; ii < im; ii += MRK) {
-                        const size_t mm = MIN((size_t)MRK, im - ii);
-                        GEMM_T g[MRK][NRK];
-                        GEMM_T *cptr = &C[(ib + ii) * N + jb + jj];
-
-                        /* initial tile: beta*C on the first K block, the
-                         * running partial result afterwards; beta == 0 never
-                         * reads C (so stale NaNs cannot leak in) */
-                        const int first = (kb == 0);
-                        for (int m = 0; m < MRK; m++)
-                            for (int n = 0; n < NRK; n++) {
-                                GEMM_T v = 0;
-                                if ((size_t)m < mm && (size_t)n < nn &&
-                                    !(first && beta == (GEMM_T)0)) {
-                                    v = cptr[(size_t)m * N + n];
-                                    if (first) v *= beta;
-                                }
-                                g[m][n] = v;
-                            }
-
-                        micro_tile(km, Ab + (ii / MRK) * km * MRK, Bp, g);
-
-                        for (size_t m = 0; m < mm; m++)
-                            for (size_t n = 0; n < nn; n++)
-                                cptr[m * N + n] = g[m][n];
-                    }
-                }
-            }
-        }
-    }
-}
-
 // Smallest row band worth a thread: below this the fork/join + barrier cost of
 // a big OpenMP team outweighs the compute (matters for N << threads * band).
 #define MIN_BAND_ROWS 32
 
-static int active_threads(size_t M, int nt)
+int gemm_active_threads(size_t M, int nt)
 {
     size_t want = M / MIN_BAND_ROWS;
     if (want < 1) want = 1;
@@ -279,26 +122,27 @@ int rung_v2_micro(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
 #ifdef _OPENMP
     nmax = omp_get_max_threads();
 #endif
-    const int nact = active_threads(M, nmax);
-    // V2 (no NUMA plan) shrinks the team itself; V3/V4 keep the full team so
-    // the pinned plan stays valid, and surplus ranks simply sit out.
-    const int shrink = (!nz || !nz->plan);
-
+    const int nact = gemm_active_threads(M, nmax);
+    // rank_rowband() below always divides M across exactly nact workers, so
+    // shrinking the team to nact changes nothing about which rows get
+    // computed or which physical core a given rank runs on (a smaller OMP
+    // team reuses the same thread-0..nact-1 prefix of the pool that
+    // numa_apply_plan() already pinned) -- it only removes the fork/join/
+    // barrier cost of nmax-nact idle ranks, which otherwise dominates once
+    // M is small relative to nmax.
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(shrink ? nact : nmax)
+    #pragma omp parallel num_threads(nact)
 #endif
     {
         int rank = 0;
 #ifdef _OPENMP
         rank = omp_get_thread_num();
 #endif
-        if (rank < nact) {
-            size_t r0, r1;
-            rank_rowband(M, rank, nact, &r0, &r1);
-            const GEMM_T *Bp = B;
-            if (nz && nz->Brep[0]) Bp = nz->Brep[rank_node(nz, rank)];
-            micro_range(A, Bp, C, N, K, r0, r1, 0, N, alpha, beta, t);
-        }
+        size_t r0, r1;
+        rank_rowband(M, rank, nact, &r0, &r1);
+        const GEMM_T *Bp = B;
+        if (nz && nz->Brep[0]) Bp = nz->Brep[rank_node(nz, rank)];
+        gemm_blocked(A, Bp, C, N, K, r0, r1, 0, N, alpha, beta, t);
     }
     return 0;
 }
@@ -328,7 +172,18 @@ int rung_v5_grid(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
     GEMM_T *C = c->C;
     
     const numa_plan_t *pl = nz ? nz->plan : NULL;
-    if (!pl) return rung_v4_repl(c, t, nz);
+    int nmax = 1;
+#ifdef _OPENMP
+    nmax = omp_get_max_threads();
+#endif
+    const int nact = gemm_active_threads(M, nmax);
+    // The P x Q grid below is only valid when it divides a full team's
+    // worth of work (its row/column math is keyed to pl->node_start_rank /
+    // pl->node_rank_count, which were built for pl->nthreads == nmax
+    // ranks). When there isn't a full team's worth of rows to hand out,
+    // fall back to V4's cheap, already-team-shrunk path instead of paying
+    // full-team fork/join for a handful of active ranks.
+    if (!pl || nact < pl->nthreads) return rung_v4_repl(c, t, nz);
 
 #ifdef _OPENMP
     #pragma omp parallel
@@ -345,7 +200,7 @@ int rung_v5_grid(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
         if (cnt <= 0 || slot < 0 || slot >= cnt) {
             size_t r0, r1;
             rank_rowband(M, r, nt, &r0, &r1);
-            micro_range(A, B, C, N, K, r0, r1, 0, N, alpha, beta, t);
+            gemm_blocked(A, B, C, N, K, r0, r1, 0, N, alpha, beta, t);
         } else {
             /* grid: P row bands x Q column bands with P*Q = cnt */
             int P = (int)(sqrt((double)cnt) + 0.5);
@@ -362,7 +217,90 @@ int rung_v5_grid(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
             size_t cc1 = N * (size_t)(q + 1) / (size_t)Q;
 
             const GEMM_T *Bp = nz->Brep[0] ? nz->Brep[ni] : B;
-            micro_range(A, Bp, C, N, K, rr0, rr1, cc0, cc1, alpha, beta, t);
+            gemm_blocked(A, Bp, C, N, K, rr0, rr1, cc0, cc1, alpha, beta, t);
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// V6 — one partition shared by compute and first-touch: each NUMA node owns a
+// contiguous row band of C (proportional to its threads), and the node's
+// threads split that band into a P x Q grid.
+// ---------------------------------------------------------------------------
+#define MIN_TILE_ELEMS (32 * 256)
+
+int gemm_grid_threads(size_t M, size_t N, int nmax)
+{
+    size_t want = M * N / MIN_TILE_ELEMS;
+    if (want < 1) want = 1;
+    return (int)MIN(want, (size_t)nmax);
+}
+
+// i-th of n boundaries over [0, len), rounded down to a multiple of `unit`
+// (counted in whole units, so the work stays balanced to within one unit).
+static size_t split_at(size_t len, size_t i, size_t n, size_t unit)
+{
+    size_t units = (len + unit - 1) / unit;
+    return MIN(units * i / n * unit, len);
+}
+
+void gemm_grid_tile(const numa_plan_t *pl, size_t M, size_t N, int rank,
+                    gemm_tile *out)
+{
+    const int node = pl->node[rank];
+    const int base = pl->node_start_rank[node];
+    const int cnt  = pl->node_rank_count[node];
+    const int slot = rank - base;
+    const size_t nt = (size_t)pl->nthreads;
+
+    const size_t nb0 = split_at(M, (size_t)base, nt, MRK);
+    const size_t nb1 = split_at(M, (size_t)(base + cnt), nt, MRK);
+    const size_t rows = nb1 - nb0;
+
+    // P x Q = cnt with tiles as square as possible: minimizes the A and B
+    // data each thread has to pack per FLOP
+    int P = 1;
+    double best = -1.0;
+    for (int p = 1; p <= cnt; p++) {
+        if (cnt % p) continue;
+        double cost = (double)rows / p + (double)N / (cnt / p);
+        if (best < 0 || cost < best) { best = cost; P = p; }
+    }
+    const int Q = cnt / P;
+    const int p = slot / Q, q = slot % Q;
+
+    out->r0 = nb0 + split_at(rows, (size_t)p, (size_t)P, MRK);
+    out->r1 = nb0 + split_at(rows, (size_t)p + 1, (size_t)P, MRK);
+    out->c0 = split_at(N, (size_t)q, (size_t)Q, NRK);
+    out->c1 = split_at(N, (size_t)q + 1, (size_t)Q, NRK);
+    out->node = node;
+    out->slot = slot;
+    out->cnt = cnt;
+    out->q = q;
+    out->Q = Q;
+}
+
+int rung_v6_numa2d(gemm_ctx *c, const gemm_tiles *t, const gemm_numa_ctx *nz)
+{
+    const numa_plan_t *pl = nz ? nz->plan : NULL;
+    if (!pl) return rung_v2_micro(c, t, nz);
+
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(pl->nthreads)
+#endif
+    {
+        int rank = 0, nt = 1;
+#ifdef _OPENMP
+        rank = omp_get_thread_num(); nt = omp_get_num_threads();
+#endif
+        // the loop only matters if the runtime hands out a smaller team
+        for (int r = rank; r < pl->nthreads; r += nt) {
+            gemm_tile g;
+            gemm_grid_tile(pl, c->M, c->N, r, &g);
+            const GEMM_T *Bp = nz->Brep[g.node] ? nz->Brep[g.node] : c->B;
+            gemm_blocked(c->A, Bp, c->C, c->N, c->K, g.r0, g.r1, g.c0, g.c1,
+                         c->alpha, c->beta, t);
         }
     }
     return 0;
@@ -380,6 +318,7 @@ const level_desc LEVEL_TABLE[LVL_COUNT] = {
     { LVL_V3,  "V3 + NUMA first-touch",      1, 1 },
     { LVL_V4,  "V4 + B replication",         1, 1 },
     { LVL_V5,  "V5 + 2D tile grid",          1, 1 },
+    { LVL_V6,  "V6 2D NUMA first-touch",     1, 1 },
     { LVL_BF16, "BF16 vdpbf16ps outer",      0, 0 },
     { LVL_MKL,      BLAS_NAME_MKL      " (" CBLAS_GEMM_SYM ")", 0, 0 },
     { LVL_AOCL,     BLAS_NAME_AOCL     " (" CBLAS_GEMM_SYM ")", 0, 0 },
@@ -398,28 +337,26 @@ int level_compiled(int id)
 
 gemm_tiles tiles_default(void)
 {
-    gemm_tiles t;
-    t.MC = 128; t.NC = 192; t.KC = 128;
-    t.MR = MRK;
-    t.NR = NRK;
-    return t;
+    return gemm_kernel_tiles();
 }
 
 int tiles_candidates(gemm_tiles *out, int max)
 {
-    /* (MC, NC, KC) combinations tried by -T tune; MR/NR are compile-time */
-    static const int combos[][3] = {
-        {  64,  64,  64 }, { 128, 128, 128 }, { 128, 192, 128 },
-        { 128, 256, 128 }, { 192, 128, 128 }, { 256, 128, 128 },
-        { 256, 256,  64 }, {  64, 256, 128 }, { 128, 128, 256 },
-        { 256, 192,  64 },
+    /* percentages of the build's default (MC, NC, KC) tried by -T tune */
+    static const int scale[][3] = {
+        { 100, 100, 100 }, {  50, 100, 100 }, { 200, 100, 100 },
+        { 100,  50, 100 }, { 100, 200, 100 }, { 100, 100,  50 },
+        { 100, 100, 200 }, { 100, 100, 300 }, {  50,  50, 200 },
+        {  25,  25, 100 },
     };
-    gemm_tiles base = tiles_default();
+    const gemm_tiles base = tiles_default();
     int n = 0;
     for (size_t i = 0;
-         i < sizeof(combos) / sizeof(combos[0]) && n < max; i++) {
+         i < sizeof(scale) / sizeof(scale[0]) && n < max; i++) {
         gemm_tiles t = base;
-        t.MC = combos[i][0]; t.NC = combos[i][1]; t.KC = combos[i][2];
+        t.MC = (int)MIN((long)base.MC * scale[i][0] / 100, 4096L);
+        t.NC = (int)MIN((long)base.NC * scale[i][1] / 100, 4096L);
+        t.KC = (int)MIN((long)base.KC * scale[i][2] / 100, 4096L);
         out[n++] = t;
     }
     return n;

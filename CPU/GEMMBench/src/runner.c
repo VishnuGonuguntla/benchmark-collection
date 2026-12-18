@@ -8,6 +8,7 @@
 #include <math.h>
 #include <errno.h>
 #include <getopt.h>
+#include <sys/mman.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -40,30 +41,30 @@ static void fill_matrices(gemm_ctx *c, int constant);   /* fwd */
 
 // Public setup: allocate 64-byte-aligned A/B/C for the ctx and fill them.
 int ladder_allocate(gemm_ctx *c, size_t M, size_t N, size_t K, int constant,
-                    int trans_b)
+                    int trans_a)
 {
     c->M = M; c->N = N; c->K = K;
     c->A = (GEMM_T *)xalloc64(M * K * sizeof(GEMM_T));
     c->B = (GEMM_T *)xalloc64(K * N * sizeof(GEMM_T));
     c->C = (GEMM_T *)xalloc64(M * N * sizeof(GEMM_T));
-    c->Bt = NULL;
+    c->At = NULL;
     fill_matrices(c, constant);
-    if (trans_b) {
-        GEMM_T *Bt = (GEMM_T *)xalloc64(N * K * sizeof(GEMM_T));
-        const GEMM_T *B = c->B;
+    if (trans_a) {
+        GEMM_T *At = (GEMM_T *)xalloc64(K * M * sizeof(GEMM_T));
+        const GEMM_T *A = c->A;
         #pragma omp parallel for schedule(static)
-        for (size_t j = 0; j < N; j++)
-            for (size_t k = 0; k < K; k++)
-                Bt[j * K + k] = B[k * N + j];
-        c->Bt = Bt;
+        for (size_t k = 0; k < K; k++)
+            for (size_t i = 0; i < M; i++)
+                At[k * M + i] = A[i * K + k];
+        c->At = At;
     }
     return 0;
 }
 
 void ladder_free(gemm_ctx *c)
 {
-    free(c->A); free(c->B); free(c->C); free(c->Bt);
-    c->A = c->B = c->C = c->Bt = NULL;
+    free(c->A); free(c->B); free(c->C); free(c->At);
+    c->A = c->B = c->C = c->At = NULL;
 }
 
 static void fill_matrices(gemm_ctx *c, int constant)
@@ -103,7 +104,7 @@ static void fill_matrices(gemm_ctx *c, int constant)
 static void usage(const char *prog, int is_sweep)
 {
     printf("Usage: %s [options]\n\n"
-           "CPU GEMM optimization ladder: V0 naive-omp .. V5 2D NUMA grid,\n"
+           "CPU GEMM optimization ladder: V0 naive-omp .. V6 2D NUMA tiles,\n"
            "plus the vendor library rungs (%s), loaded at run time from the\n"
            "paths baked in by the build.\n\n"
            "Options:\n"
@@ -124,15 +125,15 @@ static void usage(const char *prog, int is_sweep)
     printf("  -a <float>      alpha (default 1.0)\n");
     printf("  -b <float>      beta  (default 0.0)\n");
     printf("  -i <mode>       data init: random|constant (default random)\n");
-    printf("  -l <list>       rungs to run: 0..%d (6=bf16), %s, all"
+    printf("  -l <list>       rungs to run: 0..%d (7=bf16), %s, all"
            " (default: every compiled rung)\n",
            LVL_LIB_FIRST - 1, blas_tag_list());
     printf("  -T <MC,NC,KC|tune|help>   blocking params or autotune\n");
     printf("  -v              verify each rung against the reference\n");
     printf("  -c <file>       append CSV rows to <file>\n");
     printf("  -R              NUMA topology + per-rung placement report\n");
-    printf("  -B              vendor rungs read B stored transposed [NxK]\n"
-           "                  (TransB=T, ldb=K); same C, V0-V5/BF16 unaffected\n");
+    printf("  -A              vendor rungs read A stored transposed [KxM]\n"
+           "                  (TransA=T, lda=M); same C, V0-V6/BF16 unaffected\n");
     printf("\nThread count comes from the environment (Slurm/OMP_NUM_THREADS).\n");
 }
 
@@ -194,7 +195,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
         {"i", required_argument, 0, 'i'}, {"l", required_argument, 0, 'l'},
         {"T", required_argument, 0, 'T'}, {"c", required_argument, 0, 'c'},
         {"v", no_argument, 0, 'v'},       {"R", no_argument, 0, 'R'},
-        {"B", no_argument, 0, 'B'},
+        {"A", no_argument, 0, 'A'},
         {"help", no_argument, 0, 'h'},    {0,0,0,0}
     };
     memset(a, 0, sizeof(*a));
@@ -207,7 +208,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
     a->tiles = tiles_default();
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "hm:n:k:s:r:t:a:b:i:l:T:vc:Re:B",
+    while ((opt = getopt_long(argc, argv, "hm:n:k:s:r:t:a:b:i:l:T:vc:Re:A",
                               lopts, NULL)) != -1) {
         switch (opt) {
         case 'h': usage(argv[0], is_sweep); return 1;
@@ -244,7 +245,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
             break;
         case 'v': a->verify = 1; break;
         case 'R': a->report = 1; break;
-        case 'B': a->trans_b = 1; break;
+        case 'A': a->trans_a = 1; break;
         case 'c': a->csv = optarg; break;
         case 'e': a->cap = atoi(optarg); break;
         default: usage(argv[0], is_sweep); return -1;
@@ -262,7 +263,7 @@ int ladder_parse_args(int argc, char **argv, int is_sweep, ladder_args *a)
 void ladder_print_tiles(void)
 {
     gemm_tiles d = tiles_default();
-    printf("Blocking parameters (rungs V1-V5; -T MC,NC,KC):\n");
+    printf("Blocking parameters (rungs V2-V6; -T MC,NC,KC):\n");
     printf("  defaults: MC=%d NC=%d KC=%d   |   register tile MRxNR = %dx%d "
            "(compile-time)\n", d.MC, d.NC, d.KC, d.MR, d.NR);
     gemm_tiles cand[16];
@@ -292,16 +293,33 @@ static void print_footprint(const numa_topology_t *topo, const char *what,
 // staged buffers for the NUMA rungs
 // ---------------------------------------------------------------------------
 typedef struct {
-    GEMM_T *A, *B, *C;
+    GEMM_T *A, *B, *C;              // B stays NULL for V6 (replicas only)
     GEMM_T *Brep[NUMA_MAX_NODES];
+    size_t abytes, bbytes, cbytes;  // mapped sizes; every replica is bbytes
     numa_plan_t plan;
     int active;
 } staged_t;
 
+// mmap, not malloc: the pages are guaranteed untouched, even when a sweep
+// has freed same-sized buffers before.
+static GEMM_T *xmap(size_t bytes)
+{
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "out of memory mapping %zu bytes\n", bytes);
+        exit(1);
+    }
+    return (GEMM_T *)p;
+}
+
 static void stage_free(staged_t *s)
 {
-    free(s->A); free(s->B); free(s->C);
-    for (int i = 0; i < NUMA_MAX_NODES; i++) free(s->Brep[i]);
+    if (s->A) munmap(s->A, s->abytes);
+    if (s->B) munmap(s->B, s->bbytes);
+    if (s->C) munmap(s->C, s->cbytes);
+    for (int i = 0; i < NUMA_MAX_NODES; i++)
+        if (s->Brep[i]) munmap(s->Brep[i], s->bbytes);
     memset(s, 0, sizeof(*s));
 }
 
@@ -313,9 +331,12 @@ static void stage_build(staged_t *s, const gemm_ctx *base, int mode,
 {
     size_t nA = base->M * base->K, nB = base->K * base->N, nC = base->M * base->N;
     memset(s, 0, sizeof(*s));
-    s->A = (GEMM_T *)xalloc64(nA * sizeof(GEMM_T));
-    s->B = (GEMM_T *)xalloc64(nB * sizeof(GEMM_T));
-    s->C = (GEMM_T *)xalloc64(nC * sizeof(GEMM_T));
+    s->abytes = nA * sizeof(GEMM_T);
+    s->bbytes = nB * sizeof(GEMM_T);
+    s->cbytes = nC * sizeof(GEMM_T);
+    s->A = xmap(s->abytes);
+    s->B = xmap(s->bbytes);
+    s->C = xmap(s->cbytes);
     numa_plan(topo, mode, nthreads, &s->plan);
 #ifdef _OPENMP
     omp_set_num_threads(nthreads);
@@ -330,7 +351,7 @@ static void stage_build(staged_t *s, const gemm_ctx *base, int mode,
             int band = s->plan.node_rank_count[ni];
             if (band <= 0 && ni > 0) continue;
             if (band <= 0) band = 1;
-            s->Brep[ni] = (GEMM_T *)xalloc64(nB * sizeof(GEMM_T));
+            s->Brep[ni] = xmap(s->bbytes);
             // sub-plan: `band` threads, all on node ni's cpus
             numa_plan_t sp;
             memset(&sp, 0, sizeof(sp));
@@ -357,6 +378,59 @@ static void stage_build(staged_t *s, const gemm_ctx *base, int mode,
 }
 
 // ---------------------------------------------------------------------------
+// V6 staging: first-touch follows the 2D tiles the rung computes
+// ---------------------------------------------------------------------------
+static void grid_stage_build(staged_t *s, const gemm_ctx *base,
+                             const numa_topology_t *topo, int nthreads)
+{
+    const size_t M = base->M, N = base->N, K = base->K;
+    memset(s, 0, sizeof(*s));
+    s->abytes = M * K * sizeof(GEMM_T);
+    s->bbytes = K * N * sizeof(GEMM_T);
+    s->cbytes = M * N * sizeof(GEMM_T);
+    numa_plan(topo, NUMA_MODE_GROUPED, nthreads, &s->plan);
+    s->A = xmap(s->abytes);
+    s->C = xmap(s->cbytes);
+    for (int r = 0; r < nthreads; r++) {
+        int node = s->plan.node[r];
+        if (!s->Brep[node]) s->Brep[node] = xmap(s->bbytes);
+    }
+#ifdef _OPENMP
+    omp_set_num_threads(nthreads);
+#endif
+    numa_apply_plan(topo, &s->plan);
+
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nthreads)
+#endif
+    {
+        int rank = 0, nt = 1;
+#ifdef _OPENMP
+        rank = omp_get_thread_num(); nt = omp_get_num_threads();
+#endif
+        for (int r = rank; r < s->plan.nthreads; r += nt) {
+            gemm_tile g;
+            gemm_grid_tile(&s->plan, M, N, r, &g);
+            // C: exactly the tile this rank computes
+            for (size_t i = g.r0; i < g.r1; i++)
+                memcpy(s->C + i * N + g.c0, base->C + i * N + g.c0,
+                       (g.c1 - g.c0) * sizeof(GEMM_T));
+            // A: the Q ranks reading the same rows share the copy
+            size_t a0 = g.r0 + (g.r1 - g.r0) * (size_t)g.q / (size_t)g.Q;
+            size_t a1 = g.r0 + (g.r1 - g.r0) * (size_t)(g.q + 1) / (size_t)g.Q;
+            memcpy(s->A + a0 * K, base->A + a0 * K,
+                   (a1 - a0) * K * sizeof(GEMM_T));
+            // B: the node's ranks fill the node's replica
+            size_t b0 = K * (size_t)g.slot / (size_t)g.cnt;
+            size_t b1 = K * (size_t)(g.slot + 1) / (size_t)g.cnt;
+            memcpy(s->Brep[g.node] + b0 * N, base->B + b0 * N,
+                   (b1 - b0) * N * sizeof(GEMM_T));
+        }
+    }
+    s->active = 1;
+}
+
+// ---------------------------------------------------------------------------
 // rung dispatch + timing helpers
 // ---------------------------------------------------------------------------
 #include "timing.h"
@@ -378,6 +452,7 @@ static void rung_dispatch(void *v)
     case LVL_V3: rung_v3_firsttouch(r->ctx, r->t, r->nz); break;
     case LVL_V4: rung_v4_repl(r->ctx, r->t, r->nz); break;
     case LVL_V5: rung_v5_grid(r->ctx, r->t, r->nz); break;
+    case LVL_V6: rung_v6_numa2d(r->ctx, r->t, r->nz); break;
     case LVL_BF16: bf16_run(r->ctx, r->b16); break;
     default: break;                     // unreachable: rungs are enumerated
     }
@@ -492,6 +567,7 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
     }
 
     staged_t st_spread = {0}, st_group = {0};
+    staged_t st_grid = {0};
     bf16_state st_bf16 = {0};
     int reps = a->repeats;
 
@@ -577,14 +653,6 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
                 continue;
             }
             lp = &libs[slot];
-            // A previous V3-V5 rung may still have the OMP pool pinned to
-            // its NUMA plan; library worker threads inherit the creating
-            // thread's affinity mask, so one pinned master would squeeze
-            // the whole internal pool onto a single core.  Release the team
-            // to the full CPU set before touching the library.
-            numa_plan_t dp;
-            numa_plan(topo, NUMA_MODE_DEFAULT, nthreads, &dp);
-            numa_apply_plan(topo, &dp);
             if (a->report) {
                 printf("    %-8s %s\n", "library:", lp->path);
                 if (lp->info[0]) printf("    %-8s %s\n", "build:", lp->info);
@@ -597,9 +665,15 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
         gemm_ctx staged_ctx;
         gemm_numa_ctx nz = { topo, NULL, {0} };
 
+        // V2/V5 shrink their OMP team to gemm_active_threads() whenever the
+        // row count is thin relative to nthreads; staging must first-touch
+        // pages using that SAME count, or the rows a thread computes won't
+        // be the rows it first-touched (see gemm_active_threads() in levels.h).
+        const int nact = gemm_active_threads(ctx->M, nthreads);
+
         if (id == LVL_V3) {
             if (!st_spread.active)
-                stage_build(&st_spread, ctx, NUMA_MODE_SPREAD, topo, nthreads, 0);
+                stage_build(&st_spread, ctx, NUMA_MODE_SPREAD, topo, nact, 0);
             staged_ctx = *ctx;
             staged_ctx.A = st_spread.A; staged_ctx.B = st_spread.B;
             staged_ctx.C = st_spread.C;
@@ -607,13 +681,22 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
             nz.plan = &st_spread.plan;
         } else if (id == LVL_V4 || id == LVL_V5) {
             if (!st_group.active)
-                stage_build(&st_group, ctx, NUMA_MODE_GROUPED, topo, nthreads, 1);
+                stage_build(&st_group, ctx, NUMA_MODE_GROUPED, topo, nact, 1);
             staged_ctx = *ctx;
             staged_ctx.A = st_group.A; staged_ctx.B = st_group.B;
             staged_ctx.C = st_group.C;
             use_ctx = &staged_ctx;
             nz.plan = &st_group.plan;
             memcpy(nz.Brep, st_group.Brep, sizeof(nz.Brep));
+        } else if (id == LVL_V6) {
+            const int ng = gemm_grid_threads(ctx->M, ctx->N, nthreads);
+            if (!st_grid.active) grid_stage_build(&st_grid, ctx, topo, ng);
+            staged_ctx = *ctx;
+            staged_ctx.A = st_grid.A; staged_ctx.C = st_grid.C;
+            staged_ctx.B = st_grid.Brep[st_grid.plan.node[0]];
+            use_ctx = &staged_ctx;
+            nz.plan = &st_grid.plan;
+            memcpy(nz.Brep, st_grid.Brep, sizeof(nz.Brep));
         } else if (id == LVL_BF16) {
             // staged Ap/Bp, built once outside the timed region
             if (!bf16_supported()) {
@@ -628,6 +711,20 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
                        LEVEL_TABLE[id].name);
                 continue;
             }
+        }
+
+        // An earlier NUMA rung may have left the OMP team shrunk and its
+        // threads pinned.  Every rung without its own placement gets the full
+        // team back, unpinned: otherwise spinning threads can share a core
+        // (looks like a hang), and library worker threads inherit a pinned
+        // master's affinity mask.
+        if (!uses_numa) {
+#ifdef _OPENMP
+            omp_set_num_threads(nthreads);
+#endif
+            numa_plan_t dp;
+            numa_plan(topo, NUMA_MODE_DEFAULT, nthreads, &dp);
+            numa_apply_plan(topo, &dp);
         }
 
         gemm_tiles t = choose_tiles(id, ctx, use_ctx, (uses_numa ? &nz : NULL),
@@ -700,6 +797,7 @@ int ladder_run(gemm_ctx *ctx, ladder_args *a,
     free(expect);
     stage_free(&st_spread);
     stage_free(&st_group);
+    stage_free(&st_grid);
     bf16_free(&st_bf16);
     free(C0);
 

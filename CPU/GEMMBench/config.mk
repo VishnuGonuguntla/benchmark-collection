@@ -19,7 +19,7 @@ OPTIMIZATION ?= LADDER
 
 # ---------------------------------------------------------------------------
 # Ladder options
-#
+
 # Datatype of the problem: FP64 | FP32.
 # (Leave empty to fall back to the legacy PRECISION switch: DP->FP64,
 #  SP->FP32.)
@@ -42,7 +42,21 @@ DATATYPE = FP64
 # it is dropped with a note.  Building for a machine other than this one?
 # Pass BLAS_LIBS explicitly (e.g. BLAS_LIBS=aocl,openblas on EPYC).
 # Adding a library: see the checklist in src/library.h.
-BLAS_LIBS ?= auto
+BLAS_LIBS ?= all
+
+# ---------------------------------------------------------------------------
+# Kernel tunables for rungs V2..V6 (compile time; objects rebuild on change)
+#
+# Cache sizes are not build-time: set GEMM_L1_KB/L2_KB/L3_KB at run time,
+# e.g. `source env/zen4.env` (see env/*.env).
+SIMD ?=#       AVX512 | AVX2 (default: what LADDER_ARCH enables)
+MR ?=#         register-tile rows        (AVX-512: 8, AVX2: 6)
+NR_VECS ?=#    vectors per tile row      (AVX-512: 3, AVX2: 2)
+#              needs MR*NR_VECS+NR_VECS+1 <= 32 (AVX-512) or 16 (AVX2)
+MC ?=#         block sizes; empty = derived from the cache sizes (env),
+KC ?=#         and -T MC,NC,KC still overrides them at run time
+NC ?=#
+# ---------------------------------------------------------------------------
 
 # Library locations: give either an installation root (the Makefile searches
 # its lib*/ directories) or the full .so path.  The resolved absolute path is
@@ -52,31 +66,15 @@ BLAS_LIBS ?= auto
 # AOCL-BLIS: <root>/lib/libblis-mt.so
 # OpenBLAS:  <root>/lib/libopenblas*.so
 #
-MKL_PATH       = /apps/SPACK/0.23.1/opt/linux-ubuntu24.04-x86_64_v3/gcc-13.3.0/intel-oneapi-mkl-2024.2.2-ypxe56o6gvnp36cijjhjl2ajfusjriqt
-AOCL_PATH      = /home/hpc/ihpc/ihpc171h/aocl/submodules/blis/zen5
-OPENBLAS_PATH  = /home/hpc/ihpc/ihpc171h/blas/OpenBLAS/icx
+MKL_PATH       = /apps/SPACK/0.23.1/opt/linux-ubuntu24.04-x86_64_v3/gcc-13.3.0/intel-oneapi-mkl-2024.2.2-ypxe56o6gvnp36cijjhjl2ajfusjriqt # testfront
+# MKL_PATH       = /apps/spack/1.0.2/opt/linux-almalinux9-icelake/none-none/intel-oneapi-mkl-2023.2.0-spnhzpvlqtzqwesyexepuyvfnakr6dkl/mkl/2023.2.0# fritz
+AOCL_PATH      = /home/hpc/ihpc/ihpc171h/aocl/submodules/blis/zen4
+OPENBLAS_PATH  = /home/hpc/ihpc/ihpc171h/blas/OpenBLAS/genoa
 
-# Compile-time level selection: 'all' or a comma/space list of
-#   0 1 2 3 4 5 bf16 mkl aocl openblas
-# 'bf16' (V6) is the AVX512-BF16 rung: FP32 builds only; 'all' includes it
-# whenever the compiler accepts -mavx512bf16, and it is named an explicit
-# token too.  Library tokens select the matching vendor rung, which must
-# also be listed in BLAS_LIBS and have a *_PATH.  The runtime -l flag can
-# only select from these.
-LEVELS ?= all
-
-# ---------------------------------------------------------------------------
-# LIKWID marker API (hardware performance counters per rung).
-#   LIKWID=1 compiles the marker regions (src/profiler.c) in and links
-#   liblikwid, so the ladder runs as
-#       likwid-perfctr -m -g <GROUP> ./gemm_bench_<tc>_ladder ...
-#   and prints one performance-group table per rung (V0..V5 and every vendor
-#   library).  LIKWID_PATH points at an installation root; leave it empty to
-#   locate likwid through likwid-perfctr on $PATH (module load likwid).
-#   LIKWID=0 (default) compiles all markers away.
-# ---------------------------------------------------------------------------
-LIKWID ?= 1
-#LIKWID_PATH = /apps/.../likwid-5.4.1
+# Rung selection happens at RUN time: every rung is built and
+#   ./gemm_bench_<tc>_ladder -l 0,2,5,bf16,mkl,aocl,openblas   (or -l all)
+# picks the ones to run.  'bf16' needs DATATYPE=FP32 and AVX512_BF16.
+# Vendor rungs need a resolvable *_PATH above (else they are left out).
 
 # ---------------------------------------------------------------------------
 # Legacy options (used by the non-LADDER builds)

@@ -40,8 +40,8 @@ int main(int argc, char **argv)
     const size_t bM = a.M, bN = a.N, bK = a.K, cap = a.cap;
     printf("# CPU GEMM ladder sweep (%s) base %zux%zux%zu cap %zu\n",
            GEMM_DATATYPE_NAME, bM, bN, bK, cap);
-    if (a.trans_b)
-        printf("# B storage: transposed [NxK], TransB=T (vendor rungs only)\n");
+    if (a.trans_a)
+        printf("# A storage: transposed [KxM], TransA=T (vendor rungs only)\n");
     if (a.report || topo.n_nodes > 1) fputs(numa_describe(&topo), stdout);
     fflush(stdout);
 
@@ -64,7 +64,7 @@ int main(int argc, char **argv)
         fflush(stdout);
 
         gemm_ctx ctx;
-        ladder_allocate(&ctx, M, N, K, a.init_constant, a.trans_b);
+        ladder_allocate(&ctx, M, N, K, a.init_constant, a.trans_a);
         ctx.alpha = a.alpha;
         ctx.beta  = a.beta;
 

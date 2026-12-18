@@ -133,8 +133,8 @@ int  blas_open(blas_lib_id id, blas_lib_t *lib);
 void blas_use_threads(blas_lib_t *lib, int nthreads);
 
 // Run C[M,N] = alpha*A*B + beta*C row-major through the loaded library.
-// When c->Bt is set, B is read from that transposed [N,K] copy with
-// TransB=Trans, ldb=K; otherwise from c->B with NoTrans, ldb=N.
+// When c->At is set, A is read from that transposed [K,M] copy with
+// TransA=Trans, lda=M; otherwise from c->A with NoTrans, lda=K.
 // Returns 0 on success.
 int  blas_run_gemm(blas_lib_t *lib, gemm_ctx *c, int nthreads);
 

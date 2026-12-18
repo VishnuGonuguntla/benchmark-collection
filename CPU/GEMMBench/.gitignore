@@ -3,3 +3,7 @@ gemm_bench_*
 gemm_sweep_*
 *.o
 obj/
+**/results
+base
+turbo
+.env
