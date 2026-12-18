@@ -23,12 +23,12 @@ supported (`-m/-n/-k`), matching the interface of the sibling
 
 | File | Description |
 |------|-------------|
-| `src/levels.c/.h` | The ladder rungs V0–V5 + level/tile registry |
-| `src/bf16.c/.h` | V6 BF16 rung: AVX512-BF16 (`VDPBF16PS`) outer-product kernel, the only TU built with `-mavx512bf16` |
+| `src/levels.c/.h` | The ladder rungs V0–V6 + level/tile registry |
+| `src/kernel.c/.h` | Blocked intrinsics micro-kernel used by V2–V6 |
+| `src/bf16.c/.h` | V7 BF16 rung: AVX512-BF16 (`VDPBF16PS`) outer-product kernel, the only TU built with `-mavx512bf16` |
 | `src/numa.c/.h` | `/sys` NUMA topology, thread pinning, first-touch staging, `/proc/self/numa_maps` footprint report |
 | `src/library.c/.h` | Vendor-BLAS registry: runtime `dlopen` loading of MKL / AOCL-BLIS / OpenBLAS |
 | `src/runner.c/.h` | CLI, timing loops, `-T` autotune, `-v` verification, table/CSV output |
-| `src/profiler.c/.h` + `src/likwid-marker.h` | LIKWID marker regions: hardware performance counters per rung (`make LIKWID=1`) |
 | `src/ladder_bench.c` | Ladder binary, fixed shape |
 | `src/ladder_sweep.c` | Ladder binary, proportionally grown shape sweep |
 | `src/gemm_bench.c`, `src/gemm_sweep.c`, `src/cli.c`, `src/util.h` | Legacy sources (link-time BLAS) |
@@ -40,11 +40,12 @@ supported (`-m/-n/-k`), matching the interface of the sibling
 |------|------|-----------|
 | **V0** naive-omp `ijk` | — baseline | row band per thread; strided B-column reads |
 | **V1** `ikj` row locality | loop reordering | every inner update is a contiguous vector FMA; **no blocking**, so it collapses once B exceeds cache |
-| **V2** blocked micro-kernel | cache + register blocking | MC×NC×KC blocking (runtime-tuned), compile-time 4×N register tile, packed A panel, `#pragma omp simd` |
+| **V2** blocked micro-kernel | cache + register blocking | NC→KC→MC blocking (`-T`), compile-time MR×NR register tile in AVX-512/AVX2 intrinsics, packed A and B panels |
 | **V3** + NUMA first-touch | *data* localization | threads pinned round-robin across nodes before pages are touched, so each page lands on its computing node |
 | **V4** + B replication | *domain* localization | contiguous per-node thread bands, row bands aligned to sockets, and a **socket-local copy of B** → no remote reads in the inner loop |
 | **V5** + 2D tile grid | compute scheduling | per-node P×Q row/column tile grid → A/B panel reuse in LLC, C tiles remain disjoint (no cross-node reduction) |
-| **V6** BF16 `vdpbf16ps` | bf16 tensor instruction | AVX512-BF16 outer product, 32 FLOPs/instruction, fp32 I/O with A converted on the fly and B pair-packed (setup outside the timed region); FP32 builds only, prints `NOT AVAILABLE` on CPUs without AVX512_BF16 |
+| **V6** 2D NUMA first-touch | placement matched to the 2D split | each NUMA node owns a row band of C, split P×Q among its threads; first-touch follows the same tiles; B replica per node |
+| **V7** BF16 `vdpbf16ps` | bf16 tensor instruction | AVX512-BF16 outer product, 32 FLOPs/instruction, fp32 I/O with A converted on the fly and B pair-packed (setup outside the timed region); FP32 builds only, prints `NOT AVAILABLE` on CPUs without AVX512_BF16 |
 | **MKL** | vendor reference | `cblas_dgemm`/`sgemm` via `dlopen` |
 | **AOCL/BLIS** | vendor reference | same, from `libblis*.so` via `dlopen` |
 | **OpenBLAS** | vendor reference | same, from `libopenblas*.so` via `dlopen` |
@@ -52,9 +53,24 @@ supported (`-m/-n/-k`), matching the interface of the sibling
 The three library rungs are not code paths: they are rows of the registry in
 `src/library.c`, built in only when `BLAS_LIBS` selects them (see below).
 
-V3–V5 run the V2 kernel — each rung isolates exactly one placement policy
+V3–V6 run the V2 kernel — each rung isolates exactly one placement policy
 decision, and the `-R` report shows the `/proc/self/numa_maps` page
 footprint as evidence of the localization working.
+
+## Kernel tunables (compile time)
+
+Set in `config.mk` or on the `make` command line, e.g.
+`make MR=14 NR_VECS=2`.  Objects rebuild when a value changes.
+
+| Variable | Meaning |
+|----------|---------|
+| `L1_KB`, `L2_KB`, `L3_KB` | override the preset; L3 is the per-core share |
+| `SIMD` | `AVX512` or `AVX2`; default follows `LADDER_ARCH` |
+| `MR`, `NR_VECS` | register tile: rows, vectors per row (defaults 8×3 AVX-512, 6×2 AVX2) |
+| `MC`, `KC`, `NC` | block sizes; default derived from the cache sizes, `-T` overrides at run time |
+
+CSV results of V2–V5 from before the kernel change are not comparable with new
+ones, and rung id `6` now means V6 (BF16 is `7` or `bf16`).
 
 ## Build (`config.mk` / make variables)
 
@@ -62,9 +78,7 @@ footprint as evidence of the localization working.
 TOOLCHAIN    = GCC        # GCC | ICX | ICC | AOCC
 OPTIMIZATION = LADDER     # LADDER (new) or legacy: NAIVE/MKL/AOCL/OPENBLAS/CBLAS
 DATATYPE     = FP64       # FP64 | FP32 (legacy PRECISION=DP/SP also honored)
-LEVELS       = all        # compile-time subset: 0..6 (6=bf16), mkl, aocl, openblas
-BLAS_LIBS    = auto       # which vendor libraries get a rung (see below)
-LIKWID       = 0          # 1 = compile the per-rung LIKWID marker regions
+BLAS_LIBS    = all        # which vendor libraries get a rung (see below)
 MKL_PATH       = /path/to/mkl        # root or full libmkl_rt.so path
 AOCL_PATH      = /path/to/aocl       # root or full libblis*.so path
 OPENBLAS_PATH  = /path/to/openblas   # root or full libopenblas*.so path
@@ -76,12 +90,11 @@ LADDER_ARCH ?= -march=x86-64-v3      # override to -march=native on the target m
 make TOOLCHAIN=GCC MKL_PATH=/apps/SPACK/.../intel-oneapi-mkl-2024.2.2-... \
                    AOCL_PATH=/opt/amd/aocl/5.0
 
-make DATATYPE=FP32 LEVELS="2,3,4,5,openblas"  # subset build
+./gemm_bench_gcc_ladder -l 2,3,4,5,openblas   # pick rungs at run time (all are built)
 make TOOLCHAIN=ICX                            # Intel oneAPI compiler
 make TOOLCHAIN=AOCC BLAS_LIBS=aocl            # AMD: AOCL-BLIS rung only
 make BLAS_LIBS=openblas OPENBLAS_PATH=/apps/spack/.../openblas-0.3.29
 make TOOLCHAIN=GCC LADDER_ARCH=-march=native  # unlock the wide register tile
-module load likwid && make LIKWID=1           # ladder with perf-counter regions
 ```
 
 ## Vendor library rungs (`BLAS_LIBS`)
@@ -111,11 +124,10 @@ Every listed library must resolve, or the build stops with a message; under
 installation root (its `lib*/` subdirectories are searched for the soname) or
 the full `.so` path.  A rung whose object cannot be loaded at run time is not
 fatal: the ladder prints `NOT AVAILABLE` with the `dlerror()` text and carries
-on.  `LEVELS` also accepts the library tags, so `LEVELS="2,3,4,5,openblas"`
-builds a trimmed binary that still keeps the OpenBLAS reference.
+on.  Rung selection is a run-time choice (`-l`); every rung is always built.
 
 The rungs are data, not branches: `src/library.c`'s `BLAS_REGISTRY` holds one
-row per library (tag, labels, marker-region tag, path variable, gemm symbol,
+row per library (tag, labels, path variable, gemm symbol,
 thread-count setter, optional build-info symbols) and the Makefile holds the matching stanza (soname
 patterns, level bit, macro names).  Adding a uarch-tuned library for a new CPU
 means one row, one stanza, one rung id in `src/levels.h` — the CLI (`-l`), the
@@ -124,7 +136,7 @@ the registry.  `-R` prints each loaded library's path and, where the library
 reports it, its build string (OpenBLAS: detected core + kernel config).
 
 * Objects track the effective compile flags (kbuild-style stamp), so
-  switching `DATATYPE`/`LEVELS`/`BLAS_LIBS`/paths always triggers a correct
+  switching `DATATYPE`/`BLAS_LIBS`/paths always triggers a correct
   rebuild.
 * The register tile (4×8 fp64, 4×16 fp32; doubled to 4×16 / 4×32 when the
   build enables AVX-512) is **compile-time** — like the GPU ladder's
@@ -149,52 +161,22 @@ srun --cpus-per-task=64 ./gemm_bench_gcc_ladder -s 4096 -r 5 -v
 | `-r <int>` / `-t <min>` | repeats per rung / minutes per rung (0 = use -r) |
 | `-a/-b <val>` | alpha / beta (defaults 1.0 / 0.0) |
 | `-i random\|constant` | data initialization |
-| `-l <list>` | runtime subset of compiled rungs: `0..6, bf16, mkl, aocl, openblas, all` |
+| `-l <list>` | runtime subset of compiled rungs: `0..7, bf16, mkl, aocl, openblas, all` |
 | `-T <MC,NC,KC>\|tune\|help` | blocking parameters, per-rung autotune, or list options |
 | `-v` | verify every rung against the reference (AOCL → MKL → OpenBLAS → V2) |
 | `-R` | NUMA topology, loaded library paths/builds, per-rung page footprint |
 | `-c <file>` | append CSV rows (`level,M,N,K,time_s,repeats,gflops`) |
+| `-A` | vendor rungs read A stored transposed (see below) |
+
+With `-A` the vendor rungs call `cblas_<d,s>gemm` with `TransA=CblasTrans` and
+`lda=M` on a transposed `K×M` row-major copy of A, so the M values of one
+k are contiguous.  C is unchanged, and the copy is built outside
+the timed region.  V0–V6 and BF16 keep reading the `M×K` A.  CSV rows do not
+record the flag, so write `-A` runs to their own `-c` file.
 
 `gemm_sweep_gcc_ladder` takes a base shape (`-m/-n/-k` or `-s` cube) and
 grows all three dimensions ×1.2 per step until the smallest exceeds the
 `-s` cap, running the full ladder at each size.
-
-## Performance counters per rung (LIKWID markers)
-
-`make LIKWID=1` compiles the marker regions of `src/profiler.c` in and links
-`liblikwid`; the installation is located through `LIKWID_PATH` or, when that
-is empty, through `likwid-perfctr` on `$PATH` (so `module load likwid`
-suffices).  Every rung — the hand-written V0..V5, BF16, **and** the dlopen'd
-vendor libraries — is one LIKWID marker region, tagged `V0`..`V5` / `BF16` /
-`MKL` / `AOCL` / `OPENBLAS` (the vendor tags are registry data, so a newly
-added library gets its counter region with it).  A region is one **timed repetition**: the
-warmup, the `-v` verification and the `-T tune` calls run unmarked, so the
-per-region numbers describe the timed measurement, nothing else.  Under a
-Slurm cgroup, `likwid-perfctr` wants the CPU ids *within the cpuset*
-(`-C 0-$((SLURM_CPUS_ON_NODE-1))`, not absolute core ids).
-
-```bash
-# on an allocation (srun inside the wrapper, or run it on the node):
-srun likwid-perfctr -m -C 0:0-63 -g FP_RATE ./gemm_bench_gcc_ladder -s 4096 -r 3
-
-# one event group, only two rungs:
-likwid-perfctr -m -C 0:0-63 -g L2 ./gemm_bench_gcc_ladder -m 4096 -n 4096 -k 4096 -r 3 -l 2,aocl
-```
-
-After the application finishes, LIKWID prints one performance-group table
-per region — e.g. `V2 blocked micro-kernel` counted separately from `AOCL`.
-The vendor rungs are covered because LIKWID counts per hardware thread and
-the marker START/STOP runs on the full OpenMP team, whose pinned cores are
-exactly the cores the library threads get (`blas_use_threads` sizes the BLAS
-team to the ambient thread count).
-
-Without `LIKWID=1` every marker call compiles away; with `LIKWID=1` but run
-outside `likwid-perfctr -m` the markers stay disabled and the binary behaves
-exactly like the default build (no counter overhead, no pinning changes).
-Reading the counters requires PMU access on the machine — either
-`perf_event_paranoid <= 1` or a root-run `likwid-accessD`; where the PMU is
-locked for regular users, `likwid-perfctr` aborts with *"Access to
-performance monitoring registers locked"* before the benchmark starts.
 
 ## Output
 
@@ -283,3 +265,7 @@ silently ran the *single* precision entry point.
 * [BLIS framework docs](https://github.com/flame/blis) — the micro-kernel model
 * [OpenBLAS](https://www.openblas.net/) — portable, per-uarch kernel sets
 * AMD AOCL-BLIS installation guide, Intel MKL `cblas` reference
+
+## Cache sizes
+
+Per-core L1d/L2/L3-share are runtime env vars `GEMM_L1_KB`, `GEMM_L2_KB`, `GEMM_L3_KB`, used to derive MC/NC/KC. Per-machine presets live in `env/<arch>.env` (icl, spr, gnr, zen4, zen5, custom): `source env/zen4.env` before running. Unset vars fall back to 48/1024/2048 with a warning.

@@ -2,7 +2,7 @@
 # CPU GEMM benchmark collection
 #
 #   OPTIMIZATION = LADDER   → the new multi-level ladder binary
-#                             (V0..V5 + runtime-loaded vendor BLAS rungs:
+#                             (V0..V6 + runtime-loaded vendor BLAS rungs:
 #                              MKL, AOCL-BLIS, OpenBLAS — see BLAS_LIBS)
 #   OPTIMIZATION = MKL|AOCL|OPENBLAS|CBLAS|NAIVE
 #                           → legacy single-variant binaries (link-time BLAS)
@@ -36,6 +36,13 @@ else
   $(error Unknown DATATYPE '$(DATATYPE)' - use FP64 or FP32)
 endif
 
+# ---- kernel tunables (see config.mk and src/kernel.h) ------------------------
+ifneq ($(strip $(SIMD)),)
+  $(if $(filter AVX512 AVX2,$(SIMD)),,$(error Unknown SIMD '$(SIMD)' - use AVX512 or AVX2))
+  LDEFS += -DGEMM_SIMD_$(strip $(SIMD))
+endif
+$(foreach v,MR NR_VECS MC KC NC,$(if $(strip $($(v))),$(eval LDEFS += -DGEMM_$(v)=$(strip $($(v))))))
+
 # ---- vendor BLAS registry ---------------------------------------------------
 # One stanza per runtime-loaded library: the config.mk variable that locates
 # it, where to look inside an installation root, which sonames count, the
@@ -48,33 +55,34 @@ space := $(empty) $(empty)
 
 BLAS_TAGS := mkl aocl openblas
 
-BLAS_PATH_mkl         := $(MKL_PATH)
+BLAS_PATH_mkl         := $(strip $(or $(MKL_PATH),$(MKLROOT)))
 BLAS_PATHVAR_mkl      := MKL_PATH
-BLAS_DIRS_mkl         := lib/intel64 lib64 lib mkl/latest/lib/intel64 mkl/2024.2/lib/intel64
+BLAS_DIRS_mkl         := lib/intel64 lib64 lib mkl/latest/lib mkl/latest/lib/intel64 mkl/2024.2/lib mkl/2024.2/lib/intel64
 BLAS_SONAMES_mkl      := libmkl_rt.so
 BLAS_MACRO_mkl        := MKL_LIB_DEFAULT
 BLAS_HAS_mkl          := HAS_MKL_LEVEL
-BLAS_BIT_mkl          := 128
+BLAS_BIT_mkl          := 256
 
-BLAS_PATH_aocl        := $(AOCL_PATH)
+BLAS_PATH_aocl        := $(strip $(AOCL_PATH))
 BLAS_PATHVAR_aocl     := AOCL_PATH
 BLAS_DIRS_aocl        := lib lib64
 BLAS_SONAMES_aocl     := libblis-mt.so libblis.so
 BLAS_MACRO_aocl       := AOCL_LIB_DEFAULT
 BLAS_HAS_aocl         := HAS_AOCL_LEVEL
-BLAS_BIT_aocl         := 256
+BLAS_BIT_aocl         := 512
 
-BLAS_PATH_openblas    := $(OPENBLAS_PATH)
+BLAS_PATH_openblas    := $(strip $(OPENBLAS_PATH))
 BLAS_PATHVAR_openblas := OPENBLAS_PATH
 BLAS_DIRS_openblas    := lib lib64
 BLAS_SONAMES_openblas := libopenblas.so libopenblas64_.so libopenblas*.so
 BLAS_MACRO_openblas   := OPENBLAS_LIB_DEFAULT
 BLAS_HAS_openblas     := HAS_OPENBLAS_LEVEL
-BLAS_BIT_openblas     := 512
+BLAS_BIT_openblas     := 1024
 
 # Which libraries get a rung: auto | none | all | list of BLAS_TAGS
-# (config.mk documents the choice; the default is the per-CPU-vendor 'auto')
-BLAS_LIBS ?= auto
+# (config.mk documents the choice; the default 'all' builds every rung whose
+# library resolves)
+BLAS_LIBS ?= all
 BLAS_WANTED := $(subst $(comma),$(space),$(BLAS_LIBS))
 $(if $(filter-out $(BLAS_TAGS) auto none all,$(BLAS_WANTED)),\
      $(error BLAS_LIBS='$(BLAS_LIBS)' - use auto, none, all or any of: $(BLAS_TAGS)))
@@ -146,108 +154,37 @@ $(foreach t,$(BLAS_WANTED),\
       $(info note: BLAS_LIBS=$(BLAS_WHY) - '$(t)' skipped: $(BLAS_PATHVAR_$(t)) $(if $(BLAS_PATH_$(t)),holds no matching library,is unset)),\
       $(error BLAS_LIBS lists '$(t)' but $(BLAS_PATHVAR_$(t)) $(if $(BLAS_PATH_$(t)),holds no matching library,is unset) - set it to the install root or the full .so path))))
 
-# ---- compile-time level mask ----------------------------------------------
-# tokens: 0..5 (hand-written rungs), bf16 (V6, see below) and the library
-# tags of the registry above
-LEVEL_BIT_0    := 1
-LEVEL_BIT_1    := 2
-LEVEL_BIT_2    := 4
-LEVEL_BIT_3    := 8
-LEVEL_BIT_4    := 16
-LEVEL_BIT_5    := 32
-LEVEL_BIT_bf16 := 64
-LEVEL_HAND     := 0 1 2 3 4 5
-
-# ---- BF16 rung (V6) ---------------------------------------------------------
-# src/bf16.c is the only TU compiled with -mavx512bf16 (target-specific
-# LFLAGS below), so the codegen of the other rungs never changes.  The
-# kernel computes the fp32-output ladder problem, so it needs DATATYPE=FP32;
-# LEVELS=all enables it whenever the compiler takes the flags, an explicit
-# 'bf16' token fails loudly when it cannot be built.  CPUs without
-# AVX512_BF16 skip the rung at run time (the harness prints NOT AVAILABLE).
+# ---- rungs ------------------------------------------------------------------
+# Every rung is always built; pick which ones run with the runtime flag
+#   -l 0,2,5,bf16,mkl,openblas     (default: all rungs available)
+# V0..V6 live in src/levels.c + src/kernel.c.  The BF16 rung (V7) lives in src/bf16.c, the only TU
+# compiled with -mavx512bf16 (target-specific LFLAGS below) so the codegen of
+# the other rungs never changes; it is built whenever the compiler accepts
+# the flags, and at run time reports NOT AVAILABLE on FP64 builds or CPUs
+# without AVX512_BF16.  Vendor rungs are built for every library in BLAS_LIBS
+# whose path resolves (they are dlopen'd, so a missing .so only skips its rung).
 BF16_FLAGS := -mavx512f -mavx512bf16
 BF16_PROBE := $(shell echo | $(ENV_CC) $(BF16_FLAGS) -O0 -x c -c -o /dev/null - >/dev/null 2>&1 && echo yes)
 
-LEVELS ?= all
-LEVEL_TOKENS = $(subst $(comma),$(space),$(LEVELS))
+$(if $(LEVELS),$(warning LEVELS is no longer used: all rungs are always built, select them at run time with -l))
 
-$(if $(filter all,$(LEVEL_TOKENS)),,\
-  $(if $(filter-out $(LEVEL_HAND) bf16 $(BLAS_TAGS),$(LEVEL_TOKENS)),\
-       $(error Unknown LEVELS token(s) '$(filter-out $(LEVEL_HAND) bf16 $(BLAS_TAGS),$(LEVEL_TOKENS))' - use $(LEVEL_HAND), bf16, the library tags $(BLAS_TAGS), or 'all')))
-
-# BF16 enablement: 'all' picks it leniently, an explicit token demands it
-# (and gets a hard error when it cannot be built)
-BF16_ON :=
-ifneq ($(filter bf16,$(LEVEL_TOKENS)),)
-  ifneq ($(DATATYPE),FP32)
-    $(error LEVELS lists 'bf16' but the BF16 rung computes the fp32-output ladder problem - it needs DATATYPE=FP32)
-  endif
-  ifeq ($(BF16_PROBE),)
-    $(error LEVELS lists 'bf16' but $(ENV_CC) does not accept $(BF16_FLAGS))
-  endif
-  BF16_ON := yes
-endif
-ifeq ($(filter all,$(LEVEL_TOKENS)),all)
-  BF16_ON := $(if $(filter FP32,$(DATATYPE)),$(BF16_PROBE),)
-endif
-# same for the vendor tags
-$(foreach t,$(filter $(BLAS_TAGS),$(LEVEL_TOKENS)),\
-  $(if $(filter $(t),$(BLAS_ENABLED)),,\
-    $(error LEVELS references '$(t)' but that rung is not built - enable it in BLAS_LIBS and set $(BLAS_PATHVAR_$(t)))))
-
-ifeq ($(filter all,$(LEVEL_TOKENS)),all)
-  LEVEL_BITS := $(foreach i,$(LEVEL_HAND),$(LEVEL_BIT_$(i)))\
-                $(if $(BF16_ON),$(LEVEL_BIT_bf16))\
-                $(foreach t,$(BLAS_ENABLED),$(BLAS_BIT_$(t)))
-else
-  LEVEL_BITS := $(foreach t,$(LEVEL_TOKENS),\
-                 $(if $(filter $(t),$(BLAS_TAGS)),$(BLAS_BIT_$(t)),$(LEVEL_BIT_$(t))))
-endif
-ifeq ($(strip $(LEVEL_BITS)),)
-  $(error LEVELS='$(LEVELS)' selects no rung)
-endif
-LEVEL_MASK := $(shell echo $$(( $(subst $(space),+,$(LEVEL_BITS))+0 )))
-LDEFS += -DLEVEL_MASK=$(LEVEL_MASK)
-
-$(info ladder: $(DATATYPE) datatype, level mask $(LEVEL_MASK))
+$(info ladder: $(DATATYPE) datatype, runtime rung selection via -l)
 $(info ladder: vendor rungs $(if $(BLAS_ENABLED),$(BLAS_ENABLED),none))
 $(foreach t,$(BLAS_ENABLED),$(info ladder:   $(t) <- $(BLAS_SO_$(t))))
-$(info ladder: BF16 rung $(if $(BF16_ON),on ($(BF16_FLAGS) on src/bf16.c only),off$(if $(filter all,$(LEVEL_TOKENS)), - LEVELS=all: $(if $(filter FP32,$(DATATYPE)),compiler lacks $(BF16_FLAGS),needs DATATYPE=FP32))))
+$(info ladder: BF16 rung $(if $(BF16_PROBE),built ($(BF16_FLAGS) on src/bf16.c only)$(if $(filter FP32,$(DATATYPE)),, - runnable only with DATATYPE=FP32),skipped - compiler lacks $(BF16_FLAGS)))
 
 # ---- rules -----------------------------------------------------------------
-LADDER_COMMON = obj/runner.o obj/levels.o obj/library.o obj/numa.o obj/timing.o obj/profiler.o obj/bf16.o
+LADDER_COMMON = obj/runner.o obj/levels.o obj/kernel.o obj/library.o obj/numa.o obj/timing.o obj/bf16.o
 LFLAGS = $(ENV_CFLAGS) $(ENV_OMP_FLAG) $(ENV_INCDIRS) $(LDEFS)
 # Ladder-specific arch default: x86-64-v3 (AVX2+FMA era).  On the target
 # machine itself, overriding with  make LADDER_ARCH=-march=native  is the
 # honest way to benchmark SIMD rungs (V2+ benefit directly).
-LADDER_ARCH ?=  -march=x86-64-v4 #  -mcpu=neoverse-v2 
+# -mprefer-vector-width=512: LLVM (icx/clang) and GCC default to 256-bit
+# vectors even with AVX-512 enabled, which halves the FMA width of every rung
+# (check: FP_ARITH_INST_RETIRED_512B_PACKED_DOUBLE must be > 0).
+LADDER_ARCH ?=  -march=x86-64-v4 -mprefer-vector-width=512 #  -mcpu=neoverse-v2 #
 LFLAGS += $(LADDER_ARCH)
 LLIBS  = $(ENV_LIBDIRS) $(ENV_LIBS) -ldl -lm
-
-# ---- LIKWID marker API ------------------------------------------------------
-# LIKWID=1 builds the rungs with marker regions (see src/profiler.h) so the
-# ladder can be run through  likwid-perfctr -m -g <GROUP> ./gemm_bench_...
-# LIKWID_PATH may point at an installation root; when empty, likwid-perfctr
-# from $PATH locates it (e.g. after "module load likwid").
-LIKWID ?= 0
-ifeq ($(LIKWID),1)
-  ifeq ($(strip $(LIKWID_PATH)),)
-    LIKWID_BIN := $(shell command -v likwid-perfctr 2>/dev/null)
-    ifneq ($(LIKWID_BIN),)
-      LIKWID_PATH := $(realpath $(dir $(LIKWID_BIN))/..)
-    endif
-  endif
-  ifeq ($(strip $(LIKWID_PATH)),)
-    $(error LIKWID=1 needs LIKWID_PATH or likwid-perfctr on $$PATH - module load likwid or set LIKWID_PATH=/path/to/likwid)
-  endif
-  LIKWID_LIBDIR := $(firstword $(wildcard $(LIKWID_PATH)/lib $(LIKWID_PATH)/lib64))
-  ifeq ($(strip $(LIKWID_LIBDIR)),)
-    $(error LIKWID_PATH='$(LIKWID_PATH)' has no lib/ or lib64/ directory)
-  endif
-  LFLAGS += -DLIKWID_PERFMON -I$(LIKWID_PATH)/include
-  LLIBS  += -L$(LIKWID_LIBDIR) -llikwid -Wl,-rpath,$(LIKWID_LIBDIR)
-  $(info ladder: LIKWID markers <- $(LIKWID_LIBDIR))
-endif
 
 BSUF = $(shell echo "$(strip $(TOOLCHAIN))_LADDER" | tr '[:upper:]' '[:lower:]')
 EXE1 = gemm_bench_$(BSUF)
@@ -338,8 +275,8 @@ ifeq ($(PRECISION), DP)
 endif
 
 MAIN_SRCS = src/gemm_bench.c src/gemm_sweep.c
-LADDER_SRCS = src/runner.c src/levels.c src/library.c src/numa.c \
-              src/ladder_bench.c src/ladder_sweep.c src/profiler.c src/bf16.c
+LADDER_SRCS = src/runner.c src/levels.c src/kernel.c src/library.c src/numa.c \
+              src/ladder_bench.c src/ladder_sweep.c src/bf16.c
 
 # 3. Safely collect ALL OTHER .c files using wildcard and filter-out
 ALL_SRCS = $(wildcard src/*.c)

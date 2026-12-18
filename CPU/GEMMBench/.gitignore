@@ -7,3 +7,5 @@ obj/
 base
 turbo
 .env
+scripts
+tools
