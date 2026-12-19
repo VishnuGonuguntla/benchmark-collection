@@ -68,8 +68,8 @@ NC ?=#
 #
 MKL_PATH       = /apps/SPACK/0.23.1/opt/linux-ubuntu24.04-x86_64_v3/gcc-13.3.0/intel-oneapi-mkl-2024.2.2-ypxe56o6gvnp36cijjhjl2ajfusjriqt # testfront
 # MKL_PATH       = /apps/spack/1.0.2/opt/linux-almalinux9-icelake/none-none/intel-oneapi-mkl-2023.2.0-spnhzpvlqtzqwesyexepuyvfnakr6dkl/mkl/2023.2.0# fritz
-AOCL_PATH      = /home/hpc/ihpc/ihpc171h/aocl/submodules/blis/zen4
-OPENBLAS_PATH  = /home/hpc/ihpc/ihpc171h/blas/OpenBLAS/genoa
+AOCL_PATH      = $(HOME)/aocl/submodules/blis/zen4
+OPENBLAS_PATH  = $(HOME)/blas/OpenBLAS/genoa
 
 # Rung selection happens at RUN time: every rung is built and
 #   ./gemm_bench_<tc>_ladder -l 0,2,5,bf16,mkl,aocl,openblas   (or -l all)
