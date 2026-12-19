@@ -59,8 +59,7 @@ typedef GEMM_T vec_t;
 #  define V_FMA(a, b, c)  ((a) * (b) + (c))
 #endif
 
-// C[MRK][NRK] = Ap * Bp + beta * C.  has_c == (beta != 0), hoisted by the
-// caller; when 0, C is never read.
+// C[MRK][NRK] = Ap * Bp + beta * C. C is never read if beta == 0.
 static inline void micro_kernel(size_t km, const GEMM_T *restrict Ap,
                                 const GEMM_T *restrict Bp,
                                 GEMM_T *restrict C, size_t ldc, GEMM_T beta,
