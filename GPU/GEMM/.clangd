@@ -1,0 +1,40 @@
+# clangd config for the GEMM optimization-ladder benchmark.
+#
+# There is no compile_commands.json (plain Makefile build), and the project
+# is GPU-only (CUDA on NVIDIA targets, HIP on MI300X) so nvcc/hipcc-specific
+# flags from the Makefile (-gencode ..., hipcc wrapper flags, etc.) don't
+# map onto clang directly. This file hand-feeds clangd the flags it needs to
+# parse the CUDA backend (mk/include_H100.mk / config.mk default: GPU=H100,
+# _NVCC, sm_90) using the nvhpc-bundled CUDA 12.9 toolkit from `module load
+# nvhpc`. cuBLAS/cuRAND headers live in a separate math_libs tree in this
+# nvhpc layout, so they need an explicit -I.
+#
+# To point this at a different GPU target, change --cuda-gpu-arch to match
+# mk/include_<GPU>.mk's CUDA_ARCH_FLAGS (A40/A100 = sm_80/sm_86, H100 = sm_90).
+# The AMD/HIP backend (MI300X) isn't covered here — clangd has no HIP mode.
+
+CompileFlags:
+  Add:
+    - -x
+    - cuda
+    - --cuda-gpu-arch=sm_90
+    - --cuda-path=/apps/SPACK/1.1.1-gpu/opt/spack/linux-almalinux9-zen4/none-none/nvhpc-25.7-ngyb4d2pkev4t5zx6s3u6r4lcrpplqws/Linux_x86_64/25.7/cuda/12.9
+    - -I/apps/SPACK/1.1.1-gpu/opt/spack/linux-almalinux9-zen4/none-none/nvhpc-25.7-ngyb4d2pkev4t5zx6s3u6r4lcrpplqws/Linux_x86_64/25.7/math_libs/12.9/targets/x86_64-linux/include
+    - --std=c++17
+    - -D_NVCC
+    - -DMETRICS
+    - -DSIZE=4096
+    - -DNTIMES=10
+    - -DSWEEPSIZE=18000
+    - -DSWEEPNTIMES=20
+  Remove:
+    - -gencode*
+    - --generate-code*
+    - -forward-unknown-to-host-compiler
+    - -rdc=*
+
+Diagnostics:
+  UnusedIncludes: None
+
+Index:
+  Background: Build
